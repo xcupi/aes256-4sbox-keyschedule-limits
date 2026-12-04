@@ -334,7 +334,8 @@ Define the 8-byte subspace
 \[
 \mathcal{V} = \big\{ X \in \F_{2^8}^{16} : X[\text{col } 0] = 0,\; X[\text{col } 1] = 0 \big\}.
 \]
-In both $\KSFPOT(\hex{0x00}, \hex{0xEA})$ and $\KSFPOT(\hex{0x00}, \hex{0xAB})$, for every master-key difference $(\Delta \RK_0, \Delta \RK_1) \in \{0\} \times \mathcal{V}$ and every number of rounds $R \ge 1$, the key schedule produces
+Consider either $\KSFPOT(\hex{0x00}, \hex{0xEA})$ or $\KSFPOT(\hex{0x00}, \hex{0xAB})$, and let $(\Delta \RK_0, \Delta \RK_1) \in \{0\} \times \mathcal{V}$ be any master-key difference.
+Then for every round count $R \ge 1$, the key schedule produces
 \[
 \Delta \RK_{2k} = 0, \qquad \Delta \RK_{2k+1} = L_1^k(\Delta \RK_1) \in \mathcal{V} \qquad \forall k \ge 0,
 \]
@@ -639,7 +640,10 @@ Here:
     \item $\RotSub(w) = \RotWord(\SubWord(w))$ is applied on \emph{every} step $r \in \{2, \dots, 14\}$ using lane~3 of $\AKGA$ followed by $\PSHUFD(\hex{0xFF})$.
     \item The 13 distinct round constants are the standard powers of $x$ in $\F_{2^8} = \F_2[x]/(x^8 + x^4 + x^3 + x + 1)$:
     \[
-    \mathrm{RCON}_{0..12} = [\hex{0x01}, \hex{0x02}, \hex{0x04}, \hex{0x08}, \hex{0x10}, \hex{0x20}, \hex{0x40}, \hex{0x80}, \hex{0x1B}, \hex{0x36}, \hex{0x6C}, \hex{0xD8}, \hex{0xAB}],
+    \begin{aligned}
+    \mathrm{RCON}_{0..12} = [&\hex{0x01}, \hex{0x02}, \hex{0x04}, \hex{0x08}, \hex{0x10}, \hex{0x20}, \hex{0x40}, \\
+                             &\hex{0x80}, \hex{0x1B}, \hex{0x36}, \hex{0x6C}, \hex{0xD8}, \hex{0xAB}],
+    \end{aligned}
     \]
     eliminating even/odd asymmetry and preventing slide attacks.
 \end{itemize}
@@ -938,8 +942,12 @@ In AES-NI benchmarks, it keeps 97--98\% of FIPS-197 amortized encryption speed.
 \paragraph{Code Availability.}
 All source code, verification scripts, and AES-NI benchmarks are publicly available at \url{https://github.com/xcupi/aes256-4sbox-keyschedule-limits}.
 
-\paragraph{Disclosure of AI Assistance.}
-AI coding and research assistants were used during this work to help implement search tools, run hardware benchmarks, and edit parts of the manuscript text. All proofs, exact active S-box bounds, collision vectors, and AES-NI measurements were checked independently by runnable software tests.
+\section*{Usage of Generative AI}
+\noindent\textbf{Predominantly AI-generated work.}
+In accordance with the IACR Generative AI Policy, we disclose that AI coding and research assistants performed the bulk of the technical work in this paper.
+Specifically, AI tools generated the rank-nullity and subspace proofs, the automated C++/AVX2 active S-box searches, the collision solvers for $\KSFPOT$ and $\tAES\text{-}256$, the AES-NI benchmark code for $\OptKSC$, and the main draft of the manuscript.
+The human author framed the research questions, guided the overall direction of the investigation, reviewed the arguments and outputs, and takes full responsibility for the accuracy and integrity of the paper.
+Every theorem, active S-box bound, collision test vector, and AES-NI benchmark reported in this work was checked by independent runnable software tests included in the public repository.
 
 \bibliographystyle{plain}
 \bibliography{refs}
