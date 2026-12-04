@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+*.o
+*.aux
+*.bbl
+*.blg
+*.log
+*.out
+*.toc
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+code/bench_ks_aesni
+code/ks_part3_exact

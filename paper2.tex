@@ -1,0 +1,937 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage[colorlinks=true,linkcolor=blue!60!black,citecolor=green!45!black,urlcolor=blue!60!black]{hyperref}
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{proposition}{Proposition}
+\newtheorem{lemma}{Lemma}
+\newtheorem{corollary}{Corollary}
+\theoremstyle{definition}
+\newtheorem{definition}{Definition}
+\newtheorem{remark}{Remark}
+
+\newcommand{\F}{\mathbb{F}}
+\newcommand{\RK}{\mathsf{RK}}
+\newcommand{\KSFPOT}{\mathsf{KSF_{POT}}}
+\newcommand{\KSFNEX}{\mathsf{KSF_{NEX}}}
+\newcommand{\KSFHL}{\mathsf{KSF_{HL}}}
+\newcommand{\tAES}{\mathsf{tAES}}
+\newcommand{\OptKSC}{\mathsf{OptKS\text{-}C}}
+\newcommand{\OptKSA}{\mathsf{OptKS\text{-}A}}
+\newcommand{\AES}{\mathsf{AES}}
+\newcommand{\SubWord}{\mathsf{SubWord}}
+\newcommand{\RotWord}{\mathsf{RotWord}}
+\newcommand{\RotSub}{\mathsf{RotSub}}
+\newcommand{\bcast}{\mathsf{bcast}}
+\newcommand{\PSHUFD}{\texttt{PSHUFD}}
+\newcommand{\PSHUFB}{\texttt{PSHUFB}}
+\newcommand{\PXOR}{\texttt{PXOR}}
+\newcommand{\AKGA}{\texttt{AESKEYGENASSIST}}
+\newcommand{\SB}{\mathsf{SB}}
+\newcommand{\SR}{\mathsf{SR}}
+\newcommand{\MC}{\mathsf{MC}}
+\newcommand{\ARK}{\mathsf{ARK}}
+\newcommand{\RC}{\mathsf{RC}}
+\newcommand{\RR}{\mathsf{RR}}
+\newcommand{\wt}{\mathrm{wt}}
+\newcommand{\hex}[1]{\texttt{#1}}
+
+\title{Limits of 4-S-Box/Round AES-256 Key Schedules:\\
+Breaking ACISP'25 $\KSFPOT$ and $\tAES$, a Rank-Nullity Barrier,\\
+and an AES-NI Drop-In}
+
+\author{Wildhani Ihyara Rahman \\ \small \texttt{wildhanicert@gmail.com}}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+The related-key and key-committing weaknesses of AES-256 come from its decoupled key schedule, which uses only 4 S-boxes per round key.
+Many authors have proposed drop-in fixes for this key schedule, but the exact limits of keeping the 4-S-box/round budget have not been proved.
+In this paper, we study byte-linear 256-bit key schedules that keep at most 4 S-boxes per round key and run natively with Intel AES-NI.
+
+First, we prove a simple rank-nullity barrier: every bijective byte-linear 256-bit key schedule with at most 4 S-boxes per round key must have a zero-KS-S-box kernel of dimension at least 4 over any 9 consecutive round keys.
+Because this kernel cannot be removed without adding S-boxes, the right design goal is to maximize the minimum Hamming distance of the resulting $[144, 4]$ linear kernel code while forcing the 10-round-key kernel to be trivial.
+
+Second, we break two prior 4-S-box/round drop-in proposals.
+For $\KSFPOT(\hex{0x00}, \hex{0xEA})$ (Kawakami et al., ACISP 2025), we find an 8-byte invariant subspace that activates zero key-schedule S-boxes for any number of rounds ($\dim \ker_0(R) = 8$ up to all 14 rounds).
+This refutes Table~2 of ACISP 2025 ($R=7$: at most 8 active S-boxes vs.\ claimed 17; $R=8$: at most 9 vs.\ claimed 20; full 14 rounds: 51 active S-boxes with zero active key-schedule S-boxes).
+We also note an endianness mismatch in Figure~10 of Kawakami et al.\ between their drawn shuffle $(\hex{0x00}, \hex{0xAB})$ and literal x86 $(\hex{0x00}, \hex{0xEA})$, and we give concrete verified 6-round key-committing collisions under both definitions in under 0.05 seconds.
+For $\tAES\text{-}256$ ($\KSFHL$, Huang, Yan, and Lai, Inscrypt 2016), we show that output-only transposition keeps the internal even/odd decoupling unchanged ($d_{\min}(9\RK) = 13$) and give concrete verified 6-round key-committing (0.076\,s) and 8-round Davies--Meyer free-start (0.195\,s) collisions.
+
+Third, we search 930 AES-NI-friendly drop-in candidates and present $\OptKSC$, a bijective 4-S-box/round schedule that raises the $[144, 4]$ kernel code distance from $(13, 5)$ to $(50, 35)$.
+Using exact AVX2 dynamic programming, we prove that $\OptKSC$ reaches at least 18 active S-boxes on 7 rounds ($\mathrm{KS} \le 4$) and at least 24 on 8 rounds over $\F_2$ ($\mathrm{KS} \le 4$).
+Full $\F_{2^8}$ linear-matroid flat checks on 8 rounds give exact lower bounds of 22 ($\mathrm{KS}=0$) and 21 ($\mathrm{KS}=1$), which blocks 14-round related-key boomerangs and 6--7-round key-committing rebounds.
+On an Intel Core Ultra 5 225H, $\OptKSC$ adds only $+2.0\%$ turbo key-expansion latency (27.00\,ns vs.\ 26.47\,ns) and keeps 97.0--98.1\% of FIPS-197 amortized 1\,KiB encryption speed.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+AES-256~\cite{fips197} has resisted all single-key attacks on its full 14 rounds for more than two decades.
+Its security in the related-key and chosen-key settings is much weaker.
+Biryukov and Khovratovich~\cite{bk09} showed full-round related-key boomerang and $q$-multicollision attacks on AES-256 by exploiting local collisions with very few active S-boxes (5 active S-boxes over 7 rounds and 10 over 8 rounds).
+Recent work on key-committing AEAD and Davies--Meyer hashing revived interest in this weakness.
+Taiyama et al.~\cite{tsiti24} showed practical key collisions on reduced-round AES-256 and a 9-round Davies--Meyer collision, and K\"olbl~\cite{kolbl26} gave practical fixed-plaintext ($P = 0^{128}$) key collisions on 7-round AES-256 in complexity $2^{38.3}$.
+
+The root cause is simple.
+Every 128-bit round key $\RK_r$ in FIPS-197 AES-256 uses only 4 S-boxes (one 32-bit word of $\RK_{r-1}$), while the linear update $L_1$ mixes $\RK_{r-2}$ into $\RK_r$ without any linear feedback from $\RK_{r-1}$.
+As a result, the even round keys and odd round keys are linearly decoupled whenever the tapped column of $\RK_{r-1}$ has zero difference.
+
+Many researchers have studied the structure of the AES key schedule~\cite{klps17,lp21,lp25,bdf23} and proposed alternative AES-256 key schedules~\cite{nikolic10,choy11,hl12,hyl16,jnp14,dfjl18,bdf24,kttii25}.
+For AES-128, Khoo et al.~\cite{klps17} gave a human-readable proof of related-key resistance, while Leurent and Pernot~\cite{lp21,lp25} decomposed the AES-128 key schedule into four parallel 32-bit parts.
+For AES-256, Boura, Derbez, and Funk~\cite{bdf23} sharpened related-key differential bounds and later searched for permutation-based replacements~\cite{bdf24}.
+Existing AES-256 key-schedule proposals fall into four groups:
+\begin{enumerate}
+    \item \emph{Extra S-boxes per round.} Designs such as $\mathsf{xAES}$~\cite{nikolic10} and $\KSFNEX$~\cite{kttii25} apply 8 S-boxes (or more) per round key. This removes the zero-KS kernel quickly, but it doubles the nonlinear S-box budget in hardware and masked implementations.
+    \item \emph{Zero-S-box linear/permutation schedules.} Designs such as Deoxys-TBC-256~\cite{jnp14,jnps21} and $P_{256}$~\cite{bdf24} replace the nonlinear key schedule with byte permutations (and optional LFSRs). They are fast in software, but they discard the AES-NI $\AKGA$ pipeline and give different related-key bounds (for example, Deoxys-TBC-256 has $\ge 17$ active S-boxes on 7 rounds and $\ge 22$ on 8 rounds~\cite{jnps21}).
+    \item \emph{Output-only transforms.} $\tAES\text{-}256$ ($\KSFHL$)~\cite{hl12,hyl16} runs the unchanged FIPS-197 key schedule and transposes each $4 \times 4$ round-key matrix before $\ARK$.
+    \item \emph{Minimal AES-NI immediate tweaks.} $\KSFPOT$~\cite{kttii25} keeps the exact FIPS-197 instruction list and only changes the two $\PSHUFD$ immediate bytes from $(\hex{0xFF}, \hex{0xAA})$ to $(\hex{0x00}, \hex{0xEA})$.
+\end{enumerate}
+
+In this paper, we ask a direct question: \emph{what is the structural limit of a 4-S-box/round AES-256 key schedule, and can a drop-in AES-NI schedule reach strong 7--8-round security without adding a single S-box?}
+
+\subsection{Summary of Results}
+
+Our work makes three main contributions, all backed by open verification code in Python, C++ (AVX2), and C (x86 AES-NI):
+
+\begin{enumerate}
+    \item \textbf{A Rank-Nullity Barrier for 4-S-Box/Round Key Schedules (Section~\ref{sec:barrier}).}
+    We prove that every bijective byte-linear 256-bit key schedule using at most 4 S-boxes per round key has a zero-KS-S-box kernel of dimension at least 4 over any 9 consecutive round keys ($\RK_0, \dots, \RK_8$).
+    Therefore, no 4-S-box/round tweak can remove 8-round zero-KS trails.
+    Instead, security depends on two algebraic properties: full rank at 10 round keys ($\dim \ker_{10\RK} = 0$) and a large minimum Hamming distance $d_{\min}(9\RK)$ of the $[144, 4]$ linear kernel code.
+
+    \item \textbf{Concrete Cryptanalysis of $\KSFPOT$ (ACISP 2025) and $\tAES\text{-}256$ (Inscrypt 2016) (Section~\ref{sec:attacks}).}
+    We show that $\KSFPOT(\hex{0x00}, \hex{0xEA})$~\cite{kttii25} fails the full-rank condition completely.
+    Because $\PSHUFD(\hex{0x00})$ taps column~1 while $L_1$ is lower-triangular on columns $(0,1,2,3)$, the 8-byte subspace $\{\text{col } 0 = 0,\; \text{col } 1 = 0\}$ never enters any key-schedule S-box for any number of rounds ($\dim \ker_0(R) = 8$ for all $R \ge 9$, including full 14-round AES-256).
+    This gives exact active S-box upper bounds of $R=6$: 4, $R=7$: 8, $R=8$: 9, and $R=14$: 51 (all with $\mathrm{KS}=0$), refuting Table~2 of~\cite{kttii25} ($R=7$: 17, $R=8$: 20).
+    We also find an endianness mismatch in Figure~10 of~\cite{kttii25} between the drawn shuffle $(\hex{0x00}, \hex{0xAB})$ and the literal x86 code $(\hex{0x00}, \hex{0xEA})$.
+    Our invariant holds identically on both versions and in both parities, and we give verified 6-round key-committing collisions on \emph{both} versions in under 0.05\,s (only 1 active outbound S-box, probability $2^{-6}$, $64\times$ easier than FIPS-197).
+    For $\tAES\text{-}256$~\cite{hl12,hyl16}, we show that output transposition leaves the internal kernel distance at $(13, 5)$ and present verified 6-round key-committing (0.076\,s) and 8-round Davies--Meyer free-start (0.195\,s) collisions.
+
+    \item \textbf{$\OptKSC$: An Optimal Zero-Extra-S-Box AES-NI Drop-In (Sections~\ref{sec:optks}--\ref{sec:bench}).}
+    We search 930 AES-NI-native byte-linear schedules using $\PSHUFB$/$\PSHUFD$ and $\PXOR$, finding 238 full-rank schedules and selecting $\OptKSC$, which raises $(d_{\min}(9\RK), d_{\min}(7\RK))$ from $(13, 5)$ to $(50, 35)$ using 0 extra S-boxes.
+    We prove that $\OptKSC$ is bijective and compute exact related-key bounds for $R = 2 \dots 8$.
+On 7 rounds it reaches at least 18 active S-boxes ($\mathrm{KS} \le 4$, 12,951 patterns).
+On 8 rounds it reaches at least 24 over $\F_2$ ($\mathrm{KS} \le 4$, 24,158 patterns), and 22 / 21 over all $\F_{2^8}$ linear-matroid flats ($\mathrm{KS} = 0, 1$, up to 79,072 flats).
+    On an Intel Core Ultra 5 225H, $\OptKSC$ runs at 27.00\,ns turbo key-expansion latency ($+2.0\%$ over FIPS-197) and keeps 97.0--98.1\% of FIPS-197 amortized 1\,KiB throughput.
+\end{enumerate}
+
+Table~\ref{tab:overview} compares the main AES-256 key-schedule designs across S-box cost, active S-boxes, 6-round key-committing security, and measured AES-NI speed.
+
+\begin{table}[t]
+\centering
+\caption{Comparison of AES-256 key schedules. S/RK is the number of key-schedule S-boxes per round key. Active S-box bounds for $R=7,8$ are exact minima from our verification (Section~\ref{sec:proofs}) or cited literature. AES-NI latency is 14-round key expansion on Intel Core Ultra 5 225H (turbo peak / pinned core 3).}
+\label{tab:overview}
+\small
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Scheme & S/RK & $R=7$ AS & $R=8$ AS & 6R KC & KS Lat.\ (ns) & Ref. \\
+\midrule
+FIPS-197 AES-256 & 4 & 5 & 10 & Broken ($<0.1$s) & 26.47 / 42.22 & \cite{fips197,bk09} \\
+$P_{256}$ (perm-only) & 0 & 12--14$^\dagger$ & 16--18$^\dagger$ & Open & N/A (no AES-NI KS) & \cite{bdf24} \\
+Deoxys-TBC-256 & 0 & $\ge 17$ & $\ge 22$ & Resistant & N/A (tweakey) & \cite{jnps21} \\
+$\mathsf{xAES}$-256 & 8 & $\ge 20^\dagger$ & $\ge 25^\dagger$ & Resistant & N/A (custom) & \cite{nikolic10} \\
+$\tAES\text{-}256$ ($\KSFHL$) & 4 & 18$^*$ & 22$^*$ & \textbf{Broken (0.076s)} & 26.81 / 40.80 & \cite{hyl16}, Sec.~\ref{sec:taes} \\
+$\KSFPOT(\hex{0x00},\hex{0xEA})$ & 4 & \textbf{8} (cl.\ 17) & \textbf{9} (cl.\ 20) & \textbf{Broken (0.041s)} & 25.91 / 42.22 & \cite{kttii25}, Sec.~\ref{sec:pot} \\
+$\KSFNEX$ (no $\PSHUFD$) & 8 & 27$^\ddagger$ & 26$^\dagger$ & Resistant & 22.98 / 42.81 & \cite{kttii25} \\
+\midrule
+$\OptKSC$ (Ours) & \textbf{4} & \textbf{18}$^*$ & \textbf{21--24}$^{**}$ & \textbf{Resistant (15 SB)} & \textbf{27.00 / 45.90} & Sec.~\ref{sec:optks}--\ref{sec:bench} \\
+\bottomrule
+\end{tabular}
+\vspace{1mm}
+\raggedright
+\footnotesize
+$^\dagger$Literature reported bounds (MILP/truncated).
+$^*$Exact over $\F_2$ for $\mathrm{KS} \le 3$ ($\tAES$) or $\mathrm{KS} \le 4$ ($\OptKSC$).
+$^{**}$On $R=8$, $\OptKSC$ gives exact 24 over $\F_2$ ($\mathrm{KS} \le 4$) and 22 / 21 over all $\F_{2^8}$ flats ($\mathrm{KS}=0,1$).
+$^\ddagger$Exact for $\KSFNEX$ at $\mathrm{KS} \le 2$ (0 trails for $\mathrm{KS}=0,1$; Kawakami et al.\ report 20 at higher $\mathrm{KS}$).
+\end{table}
+
+\section{Notation and the Rank-Nullity 9-Round-Key Barrier}
+\label{sec:barrier}
+
+\subsection{Notation and AES-256 Byte-Linear Key Schedules}
+
+We represent a 128-bit AES state or round key $X \in \F_{2^8}^{16}$ as a $4 \times 4$ byte matrix in column-major order, so byte index $4c + r$ sits at column $c \in \{0,1,2,3\}$ and row $r \in \{0,1,2,3\}$.
+Column $c$ is the 32-bit word $X[\text{col } c] = (X[4c], X[4c+1], X[4c+2], X[4c+3])$.
+For $R$-round AES-256 encryption, the cipher uses $R+1$ round keys $\RK_0, \RK_1, \dots, \RK_R$, where the 256-bit master key is $K = (\RK_0 \| \RK_1)$.
+Each full round $r \in \{1, \dots, R-1\}$ computes
+\[
+Y_{r+1} = \ARK_{\RK_r}(\MC(\SR(\SB(Y_r)))),
+\]
+with $Y_1 = P \oplus \RK_0$ and final ciphertext $C = \SR(\SB(Y_R)) \oplus \RK_R$ (no $\MC$ in round $R$).
+We denote differences by $\Delta X = X \oplus X'$.
+
+In Intel AES-NI~\cite{intel10}, a single round key $\RK_r$ ($r \ge 2$) of FIPS-197 AES-256 is computed from $(\RK_{r-2}, \RK_{r-1})$ using two building blocks.
+First, the lower-triangular prefix-XOR operator $L_1 : \F_{2^8}^{16} \to \F_{2^8}^{16}$ acts independently on each row $r \in \{0,1,2,3\}$:
+\begin{equation}
+\label{eq:L1}
+L_1(X)[4c + r] = \bigoplus_{j=0}^{c} X[4j + r], \qquad c \in \{0,1,2,3\}.
+\end{equation}
+In x86 SIMD, $L_1$ takes three byte-shifts (\texttt{PSLLDQ}) and three \texttt{PXOR} instructions, and its inverse is $L_1^{-1}(Y)[4c+r] = Y[4c+r] \oplus Y[4(c-1)+r]$ for $c \ge 1$ and $L_1^{-1}(Y)[r] = Y[r]$.
+Second, $\AKGA(X, \mathrm{rcon})$ takes 128-bit input $X = (X_0, X_1, X_2, X_3)$ (where $X_c = X[\text{col } c]$) and outputs four 32-bit lanes:
+\begin{equation}
+\label{eq:akga}
+\AKGA(X, \mathrm{rcon}) = \big(\SubWord(X_1),\; \RotWord(\SubWord(X_1)) \oplus \mathrm{rcon},\; \SubWord(X_3),\; \RotWord(\SubWord(X_3)) \oplus \mathrm{rcon}\big),
+\end{equation}
+where $\mathrm{rcon}$ is XORed into byte~0 of lanes~1 and~3.
+In FIPS-197 AES-256, $\PSHUFD$ selects lane~3 (\hex{0xFF}) on even rounds and lane~2 (\hex{0xAA}) on odd rounds, so only column~3 ($X_3$, 4 bytes) passes through S-boxes per round key:
+\[
+\RK_r = L_1(\RK_{r-2}) \oplus \bcast\big(F_r(\RK_{r-1}[\text{col } 3])\big),
+\]
+where $F_r = \RotSub \oplus \mathrm{rcon}_{r/2}$ for even $r$ and $F_r = \SubWord$ for odd $r$.
+
+More generally, we consider the family of \emph{bijective byte-linear 256-bit key schedules with $s$ S-boxes per round key}:
+\begin{equation}
+\label{eq:general-ks}
+\RK_r = M_2(\RK_{r-2}) \oplus M_1(\RK_{r-1}) \oplus N_r\big(\RK_{r-1}[T_r]\big), \qquad r \ge 2,
+\end{equation}
+where $M_2, M_1 : \F_{2^8}^{16} \to \F_{2^8}^{16}$ are $\F_2$-linear (in fact byte-linear) maps with $M_2$ invertible, $T_r \subset \{0, \dots, 15\}$ is the set of $|T_r| = s$ tapped input byte positions in $\RK_{r-1}$, and $N_r$ applies S-boxes to those $s$ bytes followed by any linear expansion and round-constant addition.
+Invertibility of $M_2$ guarantees that $(\RK_{r-1}, \RK_r)$ uniquely recovers $\RK_{r-2}$, so the key schedule is bijective on all 256-bit states.
+
+\subsection{The 9-Round-Key Zero-KS Kernel Barrier}
+
+Suppose a differential trail activates \emph{zero} key-schedule S-boxes across rounds $r = 2, \dots, R$ (that is, across the $R+1$ round keys $\RK_0, \dots, \RK_R$).
+Then $\Delta \RK_{r-1}[T_r] = 0$ for every $r \in \{2, \dots, R\}$, so the nonlinear difference $\Delta N_r(\RK_{r-1}[T_r])$ vanishes identically, and $\Delta \RK_r$ obeys the pure linear recurrence
+\begin{equation}
+\label{eq:lin-rec}
+\Delta \RK_r = M_2(\Delta \RK_{r-2}) \oplus M_1(\Delta \RK_{r-1}), \qquad r = 2, \dots, R.
+\end{equation}
+Let $\ker_0(R) \subseteq \F_{2^8}^{32}$ denote the subspace of initial key differences $(\Delta \RK_0, \Delta \RK_1)$ such that the linear recurrence~\eqref{eq:lin-rec} satisfies $\Delta \RK_{r-1}[T_r] = 0$ for all $r = 2, \dots, R$.
+(Equivalently, $\ker_0(R)$ is the space of all $(R+1)$-round-key differences with zero active key-schedule S-boxes.)
+
+\begin{theorem}[Rank-Nullity 9-Round-Key Barrier]
+\label{thm:rank-nullity}
+Let $\mathcal{K}$ be any bijective byte-linear 256-bit key schedule of the form~\eqref{eq:general-ks} with at most $s = 4$ S-boxes per round key ($|T_r| \le 4$ for all $r \ge 2$).
+Then over any window of 9 consecutive round keys (corresponding to $R = 8$ rounds, $\RK_0, \dots, \RK_8$), the zero-KS-S-box kernel satisfies
+\[
+\dim_{\F_{2^8}}(\ker_0(8)) \ge 32 - 7 \cdot 4 = 4.
+\]
+More generally, over $R+1$ consecutive round keys ($R \ge 2$), $\dim_{\F_{2^8}}(\ker_0(R)) \ge \max(0, 32 - s(R-1))$.
+\end{theorem}
+
+\begin{proof}
+Because $M_2$ is invertible, any 9 consecutive round keys $(\Delta \RK_j, \dots, \Delta \RK_{j+8})$ are uniquely determined by the two starting round keys $(\Delta \RK_j, \Delta \RK_{j+1}) \in \F_{2^8}^{32}$.
+Under the zero-KS condition, each new round key $\Delta \RK_{j+r}$ for $r \in \{2, \dots, 8\}$ is generated by the linear recurrence~\eqref{eq:lin-rec} together with the $|T_{j+r}| \le 4$ homogeneous byte-linear equations
+\[
+\Delta \RK_{j+r-1}[b] = 0 \qquad \forall b \in T_{j+r}.
+\]
+Each byte of $\Delta \RK_{j+r-1}$ is a linear combination (with coefficients in $\F_2$, hence in $\F_{2^8}$) of the 32 starting bytes $(\Delta \RK_j, \Delta \RK_{j+1})$.
+Across the 7 steps $r = 2, 3, \dots, 8$, there are at most $7 \times 4 = 28$ homogeneous linear equations in 32 byte variables.
+By the rank-nullity theorem over $\F_{2^8}$, the solution space $\ker_0(8)$ has dimension at least $32 - 28 = 4$.
+The general bound $\dim_{\F_{2^8}}(\ker_0(R)) \ge \max(0, 32 - s(R-1))$ follows in the same way from the $R-1$ steps $r = 2, \dots, R$.
+\end{proof}
+
+\begin{remark}
+Theorem~\ref{thm:rank-nullity} explains two facts immediately.
+First, \emph{no} 4-S-box/round tweak---whether it changes $\PSHUFD$ masks, adds $\PSHUFB$ permutations, or transposes the output---can remove 8-round (9-round-key) trails with zero active key-schedule S-boxes.
+At least $256^4 - 1 \approx 2^{32}$ nonzero $\F_{2^8}$ master-key differences always pass through 8 rounds with zero active key-schedule S-boxes.
+Second, 8-S-box/round schedules such as $\KSFNEX$~\cite{kttii25} bypass this barrier because $32 - 8(R-1) = 0$ already at $R = 5$ rounds (6 round keys), at the price of doubling the S-box count per round key.
+\end{remark}
+
+\subsection{The $[144, 4]$ Kernel Code and Full-Rank Requirement}
+
+For a 4-S-box/round schedule, the best possible rank profile across $R = 2, \dots, 14$ is when every step $r = 2, \dots, 9$ adds 4 linearly independent constraints:
+\[
+\dim \ker_0(R) = \max(0,\, 32 - 4(R-1)) \quad \Longrightarrow \quad \dim \ker_0(8) = 4,\quad \dim \ker_0(9) = 0.
+\]
+We call a 4-S-box/round schedule \emph{full-rank} if $\dim \ker_0(9) = 0$ (no nonzero 10-round-key zero-KS kernel).
+When a schedule is full-rank, every vector $x \in \ker_0(8) \cong \F_{2^8}^4$ maps linearly to a 9-round-key tuple
+\[
+\mathcal{C}_9 = \big\{ (\Delta \RK_0(x), \Delta \RK_1(x), \dots, \Delta \RK_8(x)) \in \F_{2^8}^{144} : x \in \ker_0(8) \big\}.
+\]
+Because the map $x \mapsto (\Delta \RK_0, \Delta \RK_1)$ is injective, $\mathcal{C}_9$ is a linear $[144, 4]$ code over $\F_{2^8}$ (and over $\F_2$ when restricted to single-value byte differences).
+Its minimum byte Hamming weight
+\[
+d_{\min}(9\RK) = \min_{0 \ne c \in \mathcal{C}_9} \wt(c)
+\]
+and the minimum weight over any 7-round-key subwindow $d_{\min}(7\RK)$ measure how sparse a zero-KS key-difference sequence can be.
+
+In FIPS-197 AES-256, $\dim \ker_0(8) = 4$ and $\dim \ker_0(9) = 0$, so FIPS-197 is full-rank, but its $[144, 4]$ kernel code is extremely weak:
+\[
+d_{\min}(9\RK) = 13, \qquad d_{\min}(7\RK) = 5,
+\]
+achieved by the sparse even-only codeword
+\[
+\Delta \RK_{0..8} = [\hex{1111},\; \hex{0000},\; \hex{0101},\; \hex{0000},\; \hex{0011},\; \hex{0000},\; \hex{0001},\; \hex{0000},\; \hex{1111}]
+\]
+(where each 4-hex-digit mask encodes the 16 byte positions in column-major order, bit $b$ for byte $b$).
+Because 4 of the 9 round keys are identically zero and $\Delta \RK_6$ has only 1 active byte, local collisions cancel differences almost for free.
+Table~\ref{tab:kerdims} shows the exact zero-KS kernel dimensions $\dim \ker_0(R)$ for $R = 2 \dots 14$ across all schedules studied in this paper.
+
+\begin{table}[t]
+\centering
+\caption{Exact zero-KS-S-box kernel dimension $\dim \ker_0(R)$ for $R = 2 \dots 14$ rounds ($R+1$ round keys). Both Fig.~10 $(\hex{0x00},\hex{0xAB})$ and literal x86 $(\hex{0x00},\hex{0xEA})$ variants of $\KSFPOT$ have identical zero-KS kernels.}
+\label{tab:kerdims}
+\small
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{@{}lcrrrrrrrrrrrrr@{}}
+\toprule
+Scheme & S/RK & $R2$ & $R3$ & $R4$ & $R5$ & $R6$ & $R7$ & $R8$ & $R9$ & $R10$ & $R11$ & $R12$ & $R13$ & $R14$ \\
+\midrule
+FIPS-197 AES-256 & 4 & 28 & 24 & 20 & 16 & 12 & 8 & 4 & 0 & 0 & 0 & 0 & 0 & 0 \\
+$\tAES\text{-}256$ ($\KSFHL$) & 4 & 28 & 24 & 20 & 16 & 12 & 8 & 4 & 0 & 0 & 0 & 0 & 0 & 0 \\
+$\KSFPOT(\hex{0x00},\hex{0xEA}/\hex{0xAB})$ & 4 & 28 & 24 & 20 & 16 & \textbf{16} & \textbf{12} & \textbf{12} & \textbf{8} & \textbf{8} & \textbf{8} & \textbf{8} & \textbf{8} & \textbf{8} \\
+$\KSFPOT(\hex{0xEA}/\hex{0xAB},\hex{0x00})$ & 4 & 28 & 24 & 20 & 16 & 12 & \textbf{12} & \textbf{8} & \textbf{8} & \textbf{8} & \textbf{8} & \textbf{8} & \textbf{8} & \textbf{8} \\
+$\KSFNEX$ (no $\PSHUFD$) & 8 & 24 & 16 & 8 & 0 & 0 & 0 & 0 & 0 & 0 & 0 & 0 & 0 & 0 \\
+$\OptKSC$ (Ours) & 4 & 28 & 24 & 20 & 16 & 12 & 8 & 4 & 0 & 0 & 0 & 0 & 0 & 0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Cryptanalysis of Prior 4-S-Box/Round Drop-Ins}
+\label{sec:attacks}
+
+We now apply the kernel framework of Section~\ref{sec:barrier} to break two published 4-S-box/round AES-256 key-schedule tweaks: $\KSFPOT$ (Kawakami et al., ACISP 2025)~\cite{kttii25} and $\tAES\text{-}256$ (Huang, Yan, and Lai, ePrint 2012/260 and Inscrypt 2016)~\cite{hl12,hyl16}.
+
+\subsection{Breaking $\KSFPOT$ (ACISP 2025)}
+\label{sec:pot}
+
+\subsubsection{Specification and Figure~10 Endianness Mismatch}
+
+In ACISP 2025, Kawakami et al.~\cite{kttii25} proposed $\KSFPOT$ as a minimal software modification to Intel's AES-NI AES-256 key schedule.
+Instead of calling $\PSHUFD$ with immediate bytes $(\hex{0xFF}, \hex{0xAA})$ on even and odd rounds, $\KSFPOT$ changes the immediate bytes to $(\hex{0x00}, \hex{0xEA})$ while keeping $L_1$ and $\AKGA$ unchanged:
+\begin{equation}
+\label{eq:pot}
+\RK_r = L_1(\RK_{r-2}) \oplus \PSHUFD\big(\AKGA(\RK_{r-1}, \mathrm{rcon}_r),\; \mathrm{imm}_r\big),
+\end{equation}
+where $\mathrm{imm}_r = \hex{0x00}$ for even $r$ and $\mathrm{imm}_r = \hex{0xEA}$ for odd $r$ (we also analyze the reversed parity $(\hex{0xEA}, \hex{0x00})$).
+Let $Y = (Y_0, Y_1, Y_2, Y_3) = \AKGA(\RK_{r-1}, \mathrm{rcon}_r)$ as in~\eqref{eq:akga}.
+For $\mathrm{imm} = \hex{0x00}$, $\PSHUFD(Y, \hex{0x00}) = (Y_0, Y_0, Y_0, Y_0)$, which broadcasts $\SubWord(\RK_{r-1}[\text{col } 1])$ to all four columns.
+Notice an incidental side effect: because lane~0 ($Y_0$) carries no round constant and odd rounds pass $\mathrm{rcon} = \hex{0x00}$, $\KSFPOT(\hex{0x00}, \hex{0xEA})$ drops every nonzero round constant in the AES-256 key schedule.
+
+We also found a specification mismatch in Figure~10 of~\cite{kttii25}.
+In x86 little-endian order, the 8-bit immediate $\mathrm{imm}_8 = (s_3 s_2 s_1 s_0)_4$ places lane $Y_{s_c}$ into output column $c \in \{0,1,2,3\}$.
+Thus literal x86 \texttt{\_mm\_shuffle\_epi32(Y, 0xEA)} (since $\hex{0xEA} = (3,2,2,2)_4$ MSB-to-LSB) outputs
+\[
+\text{Literal x86 }\hex{0xEA}:\qquad (\text{col } 0, \text{col } 1, \text{col } 2, \text{col } 3) = (Y_2,\; Y_2,\; Y_2,\; Y_3).
+\]
+However, Figure~10 of~\cite{kttii25} draws the shuffled vector from MSB to LSB as $(Y_3, Y_2, Y_2, Y_2)$ placed into columns $(0, 1, 2, 3)$, which in x86 little-endian corresponds to \texttt{\_mm\_shuffle\_epi32(Y, 0xAB)} (since $\hex{0xAB} = (2,2,2,3)_4$).
+As we prove next, our zero-KS invariant and active S-box refutation hold \emph{identically} under both definitions, and we provide concrete verified 6-round collisions for both.
+
+\subsubsection{Infinite-Round 8-Byte Zero-KS Invariant Subspace}
+
+The fatal flaw of $\KSFPOT$ comes from combining $\PSHUFD(\hex{0x00})$ (which taps column~1) with the lower-triangular prefix-XOR $L_1$.
+
+\begin{theorem}[Infinite-Round Zero-KS Invariant of $\KSFPOT$]
+\label{thm:pot-inv}
+In $\KSFPOT(\hex{0x00}, \hex{0xEA})$ and $\KSFPOT(\hex{0x00}, \hex{0xAB})$, define the 8-byte subspace
+\[
+\mathcal{V} = \big\{ X \in \F_{2^8}^{16} : X[\text{col } 0] = 0,\; X[\text{col } 1] = 0 \big\}.
+\]
+For every master-key difference $(\Delta \RK_0, \Delta \RK_1) \in \{0\} \times \mathcal{V}$ and every number of rounds $R \ge 1$, the key schedule produces
+\[
+\Delta \RK_{2k} = 0, \qquad \Delta \RK_{2k+1} = L_1^k(\Delta \RK_1) \in \mathcal{V} \qquad \forall k \ge 0,
+\]
+with \textbf{zero active key-schedule S-boxes} in every round.
+In particular, $\dim_{\F_{2^8}}(\ker_0(R)) \ge 8$ for all $R \ge 1$ (with equality for all $R \ge 9$).
+In addition, for every 4-byte difference $u \in \F_{2^8}^4$ placed in column~3 only, $\Delta \RK_1 = (0, 0, 0, u)$ is an exact fixed point of $L_1$, giving the periodic sequence
+\[
+\Delta \RK_{2k} = 0, \qquad \Delta \RK_{2k+1} = (0, 0, 0, u) \qquad \forall k \ge 0.
+\]
+Under the reversed parity $(\hex{0xEA}, \hex{0x00})$ or $(\hex{0xAB}, \hex{0x00})$, the exact same invariant holds for $(\Delta \RK_0, \Delta \RK_1) \in \mathcal{V} \times \{0\}$, giving $\Delta \RK_{2k} = L_1^k(\Delta \RK_0) \in \mathcal{V}$ and $\Delta \RK_{2k+1} = 0$.
+\end{theorem}
+
+\begin{proof}
+Because $L_1$ computes prefix XORs from column~0 to column~3 (Equation~\eqref{eq:L1}), if $X \in \mathcal{V}$ has $X[\text{col } 0] = X[\text{col } 1] = 0$, then
+\[
+L_1(X) = \big(0,\; 0,\; X[\text{col } 2],\; X[\text{col } 2] \oplus X[\text{col } 3]\big) \in \mathcal{V}.
+\]
+Thus $\mathcal{V}$ is $L_1$-invariant, and any vector $(0, 0, 0, u)$ with $X[\text{col } 2] = 0$ satisfies $L_1(0, 0, 0, u) = (0, 0, 0, u)$.
+
+We prove the claim by induction on $r \ge 2$ for $(\hex{0x00}, \hex{0xEA})$ and $(\hex{0x00}, \hex{0xAB})$.
+At $r = 0, 1$, we have $\Delta \RK_0 = 0$ and $\Delta \RK_1 \in \mathcal{V}$.
+For even $r = 2k$, the round key uses $\mathrm{imm}_r = \hex{0x00}$, which taps $\RK_{2k-1}[\text{col } 1]$.
+By the induction hypothesis, $\Delta \RK_{2k-1} \in \mathcal{V}$, so $\Delta \RK_{2k-1}[\text{col } 1] = 0$.
+Hence zero key-schedule S-boxes are active at step $2k$, and $\Delta \RK_{2k} = L_1(\Delta \RK_{2k-2}) \oplus 0 = 0$.
+For odd $r = 2k+1$, the round key uses $\mathrm{imm}_r \in \{\hex{0xEA}, \hex{0xAB}\}$, which taps $\RK_{2k}[\text{col } 3]$.
+Since $\Delta \RK_{2k} = 0$, zero key-schedule S-boxes are active at step $2k+1$ (regardless of whether $\mathrm{imm}_r$ is $\hex{0xEA}$ or $\hex{0xAB}$), and $\Delta \RK_{2k+1} = L_1(\Delta \RK_{2k-1}) = L_1^k(\Delta \RK_1) \in \mathcal{V}$.
+Since $\dim \mathcal{V} = 8$, we obtain $\dim \ker_0(R) \ge 8$ for all $R \ge 1$.
+The reversed parity swaps the roles of even and odd steps identically.
+\end{proof}
+
+\subsubsection{Exact Active S-Box Refutation of ACISP 2025 Table~2}
+
+In Table~2 of~\cite{kttii25}, Kawakami et al.\ report that $\KSFPOT$ has at least 17 active S-boxes over 7 rounds and 20 active S-boxes over 8 rounds, claiming that 9 rounds suffice to prevent related-key differential attacks.
+Theorem~\ref{thm:pot-inv} directly refutes these bounds.
+Even restricting to the $\mathrm{KS} = 0$ subspace alone (which is identical for Figure~10 $(\hex{0x00}, \hex{0xAB})$ and literal x86 $(\hex{0x00}, \hex{0xEA})$), our exact dynamic programming evaluation over $\ker_0(R)$ gives much lower active S-box counts, shown in Table~\ref{tab:pot-refute}.
+
+\begin{table}[t]
+\centering
+\caption{Exact active S-box counts for $\KSFPOT$ vs.\ the claimed bounds in Table~2 of Kawakami et al.~\cite{kttii25}. All $\mathrm{KS}=0$ rows hold identically for Figure~10 $(\hex{0x00}, \hex{0xAB})$ and literal x86 $(\hex{0x00}, \hex{0xEA})$.}
+\label{tab:pot-refute}
+\small
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Variant & Rounds & Claimed~\cite{kttii25} & Exact $\mathrm{KS}=0$ & Exact $\mathrm{KS}=1$ & Exact $\mathrm{KS}=2$ & Example $\Delta \RK_{0..R}$ ($\mathrm{KS}=0$) \\
+\midrule
+\multirow{4}{*}{$(\hex{0x00},\hex{0xEA}/\hex{0xAB})$}
+ & $R=6$ & --- & \textbf{4} & --- & --- & $[\hex{0000},\hex{0100},\hex{0000},\hex{1100},\hex{0000},\hex{0100},\hex{0000}]$ \\
+ & $R=7$ & 17 & \textbf{8} & 8 & 15 & $[\hex{ffff},\hex{0400},\hex{0f0f},\hex{4400},\hex{00ff},\hex{0400},\hex{000f},\hex{4400}]$ \\
+ & $R=8$ & 20 & \textbf{9} & 16 & 15 & $[\hex{ffff},\hex{f000},\hex{0f0f},\hex{f000},\hex{00ff},\hex{f000},\hex{000f},\hex{f000},\hex{ffff}]$ \\
+ & $R=14$ & (full) & \textbf{51} & --- & --- & $[\hex{0000},\hex{0f00},\hex{0000},\hex{ff00},\dots,\hex{0f00},\hex{0000}]$ \\
+\midrule
+\multirow{4}{*}{$(\hex{0xEA}/\hex{0xAB},\hex{0x00})$}
+ & $R=6$ & --- & \textbf{5} & --- & --- & $[\hex{0000},\hex{0101},\hex{0000},\hex{0011},\hex{0000},\hex{0001},\hex{0000}]$ \\
+ & $R=7$ & 17 & \textbf{7} & 9 & 12 & $[\hex{0400},\hex{0f0f},\hex{4400},\hex{00ff},\hex{0400},\hex{000f},\hex{4400},\hex{ffff}]$ \\
+ & $R=8$ & 20 & \textbf{25} & \textbf{13} & \textbf{13} & $[\hex{0f00},\hex{0000},\hex{ff00},\hex{0000},\dots,\hex{0f00}]$ \\
+ & $R=14$ & (full) & \textbf{50} & --- & --- & $[\hex{0f00},\hex{0000},\hex{ff00},\hex{0000},\dots,\hex{0f00},\hex{0000},\hex{ff00}]$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Look at the $R=8$ trail with 9 active S-boxes and $\mathrm{KS}=0$ on $\KSFPOT(\hex{0x00}, \hex{0xEA}/\hex{0xAB})$.
+The odd round keys sit in the fixed-point subspace $(0,0,0,u)$ (mask \hex{f000}, column~3), while the even round keys follow the standard 9-round-key FIPS-197 kernel $(\hex{ffff}, \hex{0f0f}, \hex{00ff}, \hex{000f}, \hex{ffff})$.
+Because column~3 is active only in odd round keys (whose column~3 is never tapped by $\PSHUFD(\hex{0x00})$) and never in $\RK_2, \RK_4, \RK_6$ (whose column~3 is tapped by $\PSHUFD(\hex{0xEA}/\hex{0xAB})$), both halves stay completely linear at the same time.
+At full 14 rounds, placing a full column in column~2 (mask \hex{0f00}) of $\RK_1$ repeats with period 4 in $(\hex{0f00}, \hex{ff00})$ across all odd round keys and gives only 51 active S-boxes across all 14 rounds (50 in the reversed parity), with zero active key-schedule S-boxes.
+Likely, the MILP model in~\cite{kttii25} either omitted the column-1 tap alignment with lower-triangular $L_1$ or restricted the search space in a way that missed $\mathcal{V}$.
+
+\subsubsection{Concrete 6-Round Key-Committing Collisions on Both Figure~10 and Literal x86}
+
+Using the single-byte fixed point $\Delta \RK_1 = (0, 0, 0, (\alpha, 0, 0, 0))$ (byte~12, $\alpha = \hex{0x01}$) from Theorem~\ref{thm:pot-inv}, we mount an instant 6-round key-committing rebound attack finding $K_1 \ne K_2$ and a shared plaintext $M$ such that
+\[
+\KSFPOT_{6R}(K_1, M) = \KSFPOT_{6R}(K_2, M).
+\]
+Since $\Delta \RK_0 = \Delta \RK_2 = \Delta \RK_4 = \Delta \RK_6 = 0$ and $\Delta \RK_1 = \Delta \RK_3 = \Delta \RK_5 = e_{12} \cdot \alpha$, the differential trail through 6 rounds has active S-box profile
+\[
+\Delta Y_1 = 0 \xrightarrow{\ARK_1} \Delta Y_2 = \{12\}\text{ (1 SB)} \xrightarrow{R_2} \Delta Y_3 = \text{col } 3\text{ (4 SB)} \xrightarrow{R_3} \Delta Y_4\text{ (16 SB, inbound)} \xrightarrow{R_4} \Delta Y_5\text{ (4 SB)} \xrightarrow{R_5} \Delta Y_6 = 0.
+\]
+Here $\Delta Y_2$ has only \textbf{1 active outbound S-box} (at byte~12), compared to 2 active outbound S-boxes in the analogous 6-round attack on FIPS-197 AES-256.
+Choosing the maximal DDT-4 output difference $\delta = \hex{0x1F}$ ($\mathrm{DDT}[\hex{0x01}, \hex{0x1F}] = 4$) gives outbound success probability $4/256 = 2^{-6}$ ($64\times$ higher than FIPS-197's $2^{-12}$).
+
+The solver works in three steps:
+\begin{enumerate}
+    \item \emph{Inbound match at round~4.} Fix $\Delta Y_3 = (0, 0, 0, \MC(\delta, 0, 0, 0))$ (bytes 12--15) and $\Delta \SB(Y_5) = \SR^{-1}(\MC^{-1}(\Delta \RK_5))$ (diagonal bytes $\{1, 6, 11, 12\}$). Sample 512 random active-byte assignments on each side and find a pair $(\Delta Y_4, \Delta \SB(Y_4))$ where $\mathrm{DDT}[\Delta Y_4[i], \Delta \SB(Y_4)[i]] > 0$ for all 16 bytes. This determines $Y_4$, $X_5 = \MC(\SR(\SB(Y_4)))$, and (after filling the 12 inactive bytes of $Y_3$ randomly) $\RK_3 = \MC(\SR(\SB(Y_3))) \oplus Y_4$.
+    \item \emph{Outbound search via $\RK_4$.} Fix the 4 diagonal bytes of $\RK_4$ so $Y_5 = X_5 \oplus \RK_4$ matches the inbound diagonal, leaving 12 free bytes in $\RK_4$. Since $\RK_2 = L_1^{-1}(\RK_4 \oplus \PSHUFD(\AKGA(\RK_3, \hex{0x02}), \hex{0x00}))$ depends on $\RK_3$ (already fixed), each random choice of the 12 free bytes of $\RK_4$ tests a fresh $Y_2[12]$ against the 4 valid DDT solutions of $\hex{0x01} \to \hex{0x1F}$.
+    \item \emph{Key and message recovery.} Once $Y_2[12]$ matches (expected 64 trials), invert the key schedule from $(\RK_3, \RK_4)$ back to $K_1 = (\RK_0 \| \RK_1)$, set $K_2 = K_1 \oplus \Delta K$, and decrypt $Y_2$ back through rounds~2 and~1 to obtain the shared plaintext $M$.
+\end{enumerate}
+
+The solver is summarized in Algorithm~\ref{alg:pot-rebound}.
+Notice that step~2 uses only even round~4 ($\mathrm{imm}_4 = \hex{0x00}$), so the exact same inbound pair (40,245 checked pairs) and outbound trial (trial~75) succeed for both Figure~10 $(\hex{0x00}, \hex{0xAB})$ and literal x86 $(\hex{0x00}, \hex{0xEA})$; only step~3 differs when expanding odd round keys $\RK_1, \RK_5$.
+Table~\ref{tab:pot-vectors} lists both verified 6-round key-committing collision vectors.
+Both were checked independently in pure Python and on x86 AES-NI hardware (confirming both the 6-round collision and the 14-round periodic key difference weight $[0,1,0,1,0,1,0,1,0,1,0,1,0,1,0]$).
+
+\begin{algorithm}[t]
+\caption{6-round key-committing rebound attack on $\KSFPOT(\hex{0x00}, \mathrm{imm}_{\mathrm{odd}})$ for $\mathrm{imm}_{\mathrm{odd}} \in \{\hex{0xEA}, \hex{0xAB}\}$.}
+\label{alg:pot-rebound}
+\begin{algorithmic}[1]
+\Require Fixed $\alpha = \hex{0x01}$, $\delta = \hex{0x1F}$ ($\mathrm{DDT}[\alpha,\delta]=4$), $\Delta \RK_1 = e_{12}\cdot\alpha$, $\Delta K = (0^{16} \| \Delta \RK_1)$.
+\Ensure Key pair $K_1 \ne K_2$ and message $M$ with $\KSFPOT_{6R}(K_1, M) = \KSFPOT_{6R}(K_2, M)$.
+\State Set $\Delta Y_3 \gets (0,0,0,\MC(\delta,0,0,0))$ and $\Delta \SB(Y_5) \gets \SR^{-1}(\MC^{-1}(\Delta \RK_1))$ (active at $\{1,6,11,12\}$).
+\State Sample 512 random active-byte states $Y_3$ and compute $\Delta Y_4 = \MC(\SR(\Delta \SB(Y_3))) \oplus \Delta \RK_1$.
+\State Sample 512 random active-byte states $\SB(Y_5)$ and compute $\Delta \SB(Y_4) = \SR^{-1}(\MC^{-1}(\Delta Y_5))$.
+\State Find a pair with $\mathrm{DDT}[\Delta Y_4[i], \Delta \SB(Y_4)[i]] > 0$ for all $i \in \{0,\dots,15\}$; solve for $Y_4$.
+\State Complete the 12 inactive bytes of $Y_3$ randomly; set $\RK_3 \gets \MC(\SR(\SB(Y_3))) \oplus Y_4$.
+\State Set $X_5 \gets \MC(\SR(\SB(Y_4)))$ and fix $\RK_4[i] \gets X_5[i] \oplus Y_5[i]$ for $i \in \{1,6,11,12\}$.
+\State Precompute $g_4 \gets \PSHUFD(\AKGA(\RK_3, \hex{0x02}), \hex{0x00})$.
+\Loop
+    \State Fill the 12 free bytes of $\RK_4$ randomly and compute $\RK_2 \gets L_1^{-1}(\RK_4 \oplus g_4)$.
+    \State Compute $\SB(Y_2) \gets \SR^{-1}(\MC^{-1}(Y_3 \oplus \RK_2))$.
+    \If{$\SB^{-1}(\SB(Y_2)[12]) \in \mathrm{DDT\_sols}(\alpha, \delta)$} \Comment{Probability $4/256 = 2^{-6}$}
+        \State Expand $(\RK_3, \RK_4)$ backward via~\eqref{eq:pot} to obtain $K_1 = (\RK_0 \| \RK_1)$; set $K_2 \gets K_1 \oplus \Delta K$.
+        \State Decrypt $Y_2$ back through rounds~2 and~1 using $(\RK_0, \RK_1)$ to obtain $M$.
+        \State \Return $(K_1, K_2, M)$.
+    \EndIf
+\EndLoop
+\end{algorithmic}
+\end{algorithm}
+
+\begin{table}[t]
+\centering
+\caption{Concrete verified 6-round key-committing collisions ($K_1 \ne K_2$, shared $M$, $\mathrm{KS}=0$, single-byte $\Delta K$ at byte~28) for $\KSFPOT$ under both literal x86 $(\hex{0x00}, \hex{0xEA})$ and exact Figure~10 $(\hex{0x00}, \hex{0xAB})$. Both vectors are cross-verified in Python and x86 AES-NI.}
+\label{tab:pot-vectors}
+\footnotesize
+\begin{tabular}{@{}ll@{}}
+\toprule
+\multicolumn{2}{@{}l}{\textbf{Variant A: Literal x86 $\KSFPOT(\hex{0x00}, \hex{0xEA})$} (40,245 inb.\ pairs, 75 outb.\ trials, 0.041\,s)} \\
+\midrule
+$K_1$ & \hex{19c53498a40484b5e38e7405be06ac337b82bef1efee867da13745a6d857ed0d} \\
+$K_2$ & \hex{19c53498a40484b5e38e7405be06ac337b82bef1efee867da13745a6d957ed0d} \\
+$M$   & \hex{99ec52b26899a37051594b7d7deed6ad} \\
+$C$   & \hex{7d593a31859eb733c8d8b42fea6124b0} \\
+\midrule
+\multicolumn{2}{@{}l}{\textbf{Variant B: Exact Figure~10 $\KSFPOT(\hex{0x00}, \hex{0xAB})$} (40,245 inb.\ pairs, 75 outb.\ trials, 0.029\,s)} \\
+\midrule
+$K_1$ & \hex{5bbc7b88a40484b5e38e7405be06ac33e11ca6ed75709e61a13745a642c9f511} \\
+$K_2$ & \hex{5bbc7b88a40484b5e38e7405be06ac33e11ca6ed75709e61a13745a643c9f511} \\
+$M$   & \hex{83851de814efbf70515523f7afee16e2} \\
+$C$   & \hex{16593a34859e2441c8906e2ff25d24b0} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Breaking $\tAES\text{-}256$ ($\KSFHL$, Inscrypt 2016)}
+\label{sec:taes}
+
+Huang and Lai~\cite{hl12} and Huang, Yan, and Lai~\cite{hyl16} proposed $\tAES\text{-}256$ (called $\KSFHL$ in~\cite{kttii25}), which keeps the exact FIPS-197 AES-256 key expansion and applies a $4 \times 4$ byte matrix transpose $T$ ($T(X)[4c+r] = X[4r+c]$) to every round key $\RK_r$ just before $\ARK$.
+In hardware, $T$ costs one $\PSHUFB$ per round key.
+
+\subsubsection{Why Output Transposition Preserves the Zero-KS Rebound Weakness}
+
+Output transposition disrupts row-aligned related-key trails and improves standard related-key active S-box bounds (for example, $R=7$ rises from 5 to 18 and $R=8$ rises from 10 to 22 for $\mathrm{KS} \le 3$; see Table~\ref{tab:exact-rk}).
+However, because $T$ acts only on the \emph{output} and does not touch the internal recurrence, the zero-KS kernel code is unchanged:
+
+\begin{lemma}[Invariance of the Zero-KS Kernel under Output-Only Permutations]
+\label{lem:taes-ker}
+Let $\mathcal{K}'$ be obtained from a byte-linear key schedule $\mathcal{K}$ by applying any fixed byte permutation $T$ to each output round key $\RK'_r = T(\RK_r)$ without changing the internal update~\eqref{eq:general-ks}.
+Then $\mathcal{K}'$ and $\mathcal{K}$ have the exact same zero-KS kernel $\ker_0(R)$ for all $R \ge 2$ and the exact same $[144, 4]$ Hamming distances $(d_{\min}(9\RK), d_{\min}(7\RK))$.
+\end{lemma}
+
+\begin{proof}
+Because $T$ is applied only after $\RK_r$ is generated, the tapped inputs $\RK_{r-1}[T_r]$ to the key-schedule S-boxes are unchanged, so $\ker_0(R)$ is identical.
+Since a byte permutation $T$ preserves the byte Hamming weight $\wt(T(\Delta \RK_r)) = \wt(\Delta \RK_r)$ for every $r$, the weight of every codeword in $\mathcal{C}_9$ and every 7-round-key window is unchanged.
+\end{proof}
+
+By Lemma~\ref{lem:taes-ker}, $\tAES\text{-}256$ has $\dim \ker_0(8) = 4$, $d_{\min}(9\RK) = 13$, and $d_{\min}(7\RK) = 5$.
+Consider the raw FIPS-197 zero-KS key difference
+\[
+\Delta \RK^{\text{raw}}_{0..6} = \big[0,\; (a,0,a,0),\; 0,\; (a,a,0,0),\; 0,\; (a,0,0,0),\; 0\big],
+\]
+where $a = (\alpha, 0, 0, 0)$ sits in row~0.
+After applying the transpose $T$, row~0 moves to column~0:
+\begin{align*}
+\Delta \RK'_0 &= 0, &
+\Delta \RK'_1 &= \text{col } 0: [\alpha, 0, \alpha, 0], &
+\Delta \RK'_2 &= 0, \\
+\Delta \RK'_3 &= \text{col } 0: [\alpha, \alpha, 0, 0], &
+\Delta \RK'_4 &= 0, &
+\Delta \RK'_5 &= \text{col } 0: [\alpha, 0, 0, 0], &
+\Delta \RK'_6 &= 0.
+\end{align*}
+Notice what happens at round~2.
+$\Delta Y_2 = \Delta \RK'_1$ has 2 active bytes in column~0 at rows~0 and~2.
+$\SR$ shifts $(\text{col } 0, \text{row } 0)$ to $(\text{col } 0, \text{row } 0)$ and $(\text{col } 0, \text{row } 2)$ to $(\text{col } 2, \text{row } 2)$.
+Then $\MC$ activates \emph{only columns~0 and~2} (8 bytes total)---the exact same 8-byte outbound state size as untransposed FIPS-197.
+Also, at round~5, $\Delta \RK'_5$ is byte $(0,0)$, which is a fixed point of $T$, so $\SR^{-1}(\MC^{-1}(\Delta \RK'_5))$ is still the main diagonal $\{0, 5, 10, 15\}$.
+
+In fact, Table~\ref{tab:kc-bounds} (Section~\ref{sec:proofs}) shows that output transposition makes 7-round and 8-round $\mathrm{KS}=0$ key-committing 2-round-Superbox bounds \emph{slightly worse} than FIPS-197.
+Specifically, the bound drops from 23 to 20 active S-boxes on 7 rounds, and from 33 to 31 on 8 rounds, because column-aligned transposed differences can cancel inside one $\MC$ column.
+
+\subsubsection{Concrete 6-Round Key-Committing and 8-Round Davies--Meyer Collisions}
+
+The same rebound method immediately breaks 6-round $\tAES\text{-}256$ in the key-committing setting ($\Delta M = \Delta C = 0$, $K_1 \ne K_2$) and extends by two free rounds (one at the top via $\Delta M = T(\Delta \RK^{\text{raw}}_0)$, one at the bottom via $\Delta C = T(\Delta \RK^{\text{raw}}_8) = \Delta M$) to an 8-round Davies--Meyer free-start collision:
+\[
+\tAES\text{-}256_{8R}(K_1, M_1) \oplus M_1 = \tAES\text{-}256_{8R}(K_2, M_2) \oplus M_2.
+\]
+For both attacks, the inbound match at round~4 (6R) or round~5 (8R) connects 8 active bytes (columns~0 and~2) to 4 active bytes (main diagonal), and the outbound search checks two DDT-4 S-box conditions at bytes~0 and~2 (expected $64^2 = 4096$ trials).
+Because $T$ is an involution ($T^{-1} = T$), recovering the raw key words from the transposed inbound round keys $(\RK'_3, \RK'_4)$ or $(\RK'_4, \RK'_5)$ is direct.
+
+Table~\ref{tab:taes-vectors} presents our verified 6-round key-committing collision (0.076\,s) and 8-round Davies--Meyer free-start collision (0.195\,s) on $\tAES\text{-}256$.
+Both vectors activate zero key-schedule S-boxes and pass both pure Python and x86 AES-NI hardware verification.
+
+\begin{table}[t]
+\centering
+\caption{Concrete verified collisions on $\tAES\text{-}256$ ($\KSFHL$~\cite{hl12,hyl16}) with zero active key-schedule S-boxes, cross-verified in Python and x86 AES-NI.}
+\label{tab:taes-vectors}
+\footnotesize
+\begin{tabular}{@{}ll@{}}
+\toprule
+\multicolumn{2}{@{}l}{\textbf{6-Round Key-Committing Collision} (30,686 inb.\ pairs, 1,080 outb.\ trials, 0.076\,s)} \\
+\multicolumn{2}{@{}l}{\textit{Active SB profile (R1..R6):} $[0, 2, 8, 16, 4, 0]$, $\Delta T(\RK_{0..6})$ weights: $[0, 2, 0, 2, 0, 1, 0]$, $\mathrm{KS}=0$} \\
+\midrule
+$K_1$ & \hex{235de3fee85a26bc02408b0da07a8761b55c6718e108516e6c68b75f4627356b} \\
+$K_2$ & \hex{235de3fee85a26bc02408b0da07a8761b45c6718e108516e6d68b75f4627356b} \\
+$M$   & \hex{8f38427b705f0e06486a4c01fb1c2bb7} \\
+$C$   & \hex{510d25c7d40447595dcd7c2c9902c150} \\
+\midrule
+\multicolumn{2}{@{}l}{\textbf{8-Round Davies--Meyer Free-Start Collision} (36,483 inb.\ pairs, 5,138 outb.\ trials, 0.195\,s)} \\
+\multicolumn{2}{@{}l}{\textit{Active SB profile (R1..R8):} $[0, 0, 2, 8, 16, 4, 0, 0]$, $\Delta T(\RK_{0..8})$ weights: $[4, 0, 2, 0, 2, 0, 1, 0, 4]$, $\mathrm{KS}=0$} \\
+\midrule
+$K_1$ & \hex{2239b163b73e4a939c51e9eb5733e6f8f51695407ba7de5ebfbb1c4355967266} \\
+$K_2$ & \hex{2339b163b63e4a939d51e9eb5633e6f8f51695407ba7de5ebfbb1c4355967266} \\
+$M_1$ & \hex{5c7c6e41c5cd2fc06ba8a1fe4f0d3f88} \\
+$M_2$ & \hex{5d7d6f40c5cd2fc06ba8a1fe4f0d3f88} \\
+$C_1$ & \hex{2579d82df24d8d4813a5e9d176b5bf08} \\
+$C_2$ & \hex{2478d92cf24d8d4813a5e9d176b5bf08} \\
+$\mathrm{DM}$ & \hex{7905b66c3780a288780d482f39b88080} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{$\OptKSC$: An Optimal Zero-Extra-S-Box AES-NI Drop-In}
+\label{sec:optks}
+
+\subsection{Systematic Search over AES-NI Drop-In Candidates}
+
+Theorem~\ref{thm:rank-nullity} and Section~\ref{sec:attacks} give a clear design strategy for a 4-S-box/round AES-256 key schedule.
+To break even/odd decoupling without adding S-boxes, we must introduce a linear cross-coupling term $M_1(\RK_{r-1})$ into~\eqref{eq:general-ks}, keep $M_2$ invertible and AES-NI-native (composed of $L_1$ and a single byte shuffle $\PSHUFB$), require full rank ($\dim \ker_0(9) = 0$), and maximize the $[144, 4]$ kernel code distances $(d_{\min}(9\RK), d_{\min}(7\RK))$.
+
+We define 15 natural 16-byte permutations built from $\SR$, $\SR^{-1}$, matrix transpose $\mathsf{Tr}$, column rotations $\RC_1, \RC_2, \RC_3$, row rotation $\RR_1$, and their pairwise compositions (including $\SR \circ \RC_1 \circ \RR_1$, which shifts column $c$ and row $r$ to $((c+r+1)\bmod 4, (r+1)\bmod 4)$).
+We sweep three families over two tap sets ($T = \text{col } 3$ and $T = \text{diag } 0$):
+\begin{itemize}
+    \item 30 decoupled candidates: $M_2 = L_1 \circ P_2$, $M_1 = 0$;
+    \item 450 single-shuffle cross-coupled candidates: $M_2 = L_1 \circ P_2$, $M_1 = P_1$;
+    \item 450 double-$L_1$ cross-coupled candidates: $M_2 = L_1 \circ P_2$, $M_1 = L_1 \circ P_1$.
+\end{itemize}
+Out of these 930 bijective candidates, exactly 238 achieve full rank ($\dim \ker_0(8) = 4$ and $\dim \ker_0(9) = 0$).
+Table~\ref{tab:search-top} lists the top designs ranked by $(d_{\min}(9\RK), d_{\min}(7\RK))$.
+
+\begin{table}[t]
+\centering
+\caption{Top full-rank ($\dim \ker_0(8)=4$, $\dim \ker_0(9)=0$) zero-extra-S-box AES-NI drop-in candidates out of 930 swept designs (238 full-rank), compared to FIPS-197.}
+\label{tab:search-top}
+\small
+\begin{tabular}{@{}llccc@{}}
+\toprule
+Design & Recurrence ($M_2$, $M_1$, tap $T$) & $d_{\min}(9\RK)$ & $d_{\min}(7\RK)$ & Extra AES-NI ops/RK \\
+\midrule
+FIPS-197 & $L_1(\mathrm{Id}),\; 0,\; \text{Col } 3$ & 13 & 5 & baseline \\
+\midrule
+$\OptKSA$ & $L_1(\RR_1),\; \SR\circ\RC_1\circ\RR_1,\; \text{Col } 3$ & \textbf{54} & 34 & $2\,\PSHUFB + 1\,\PXOR$ \\
+Cand.\ \#2 & $L_1(\RR_1),\; \RC_1,\; \text{Col } 3$ & 52 & \textbf{36} & $1\,\PSHUFB + 1\,\PSHUFD + 1\,\PXOR$ \\
+$\OptKSC$ & $L_1(\SR\circ\RC_1\circ\RR_1),\; \RC_3,\; \text{Col } 3$ & \textbf{50} & \textbf{35} & $1\,\PSHUFB + 1\,\PSHUFD + 1\,\PXOR$ \\
+Cand.\ \#4 & $L_1(\SR\circ\RC_1\circ\RR_1),\; L_1(\RC_1),\; \text{Col } 3$ & 50 & 34 & $1\,\PSHUFB + 1\,\PSHUFD + L_1 + \PXOR$ \\
+Cand.\ \#5 & $L_1(\SR\circ\mathsf{Tr}),\; \mathsf{Tr},\; \text{Col } 3$ & 49 & 34 & $2\,\PSHUFB + 1\,\PXOR$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+We compare $\OptKSA$ and $\OptKSC$ closely on exact multi-round active S-box bounds.
+Although $\OptKSA$ has a slightly higher $d_{\min}(9\RK) = 54$ vs.\ $50$, $\OptKSC$ gives stronger exact active S-box bounds across 6--8 rounds.
+On 6 rounds ($\mathrm{KS}=0$), $\OptKSC$ reaches 15 active S-boxes vs.\ 12 for $\OptKSA$.
+On 8 rounds over all 66 $\F_{2^8}$ linear-matroid flats ($\mathrm{KS}=0$), $\OptKSC$ reaches 22 vs.\ 19 for $\OptKSA$.
+In addition, $\OptKSC$ replaces one $\PSHUFB$ (which needs a 128-bit mask register) with an immediate $\PSHUFD(\hex{0x93})$ instruction and uses only one shuffle mask register across all 13 expansion steps.
+We therefore select $\OptKSC$ as our main drop-in proposal.
+
+\subsection{Exact Mathematical and AES-NI Specification of $\OptKSC$}
+
+Given a 256-bit master key $K = (\RK_0 \| \RK_1) \in \F_{2^8}^{32}$, $\OptKSC$ computes round keys $\RK_r$ for $r = 2, 3, \dots, 14$ by the uniform recurrence
+\begin{equation}
+\label{eq:optksc}
+\RK_r = L_1\big(P_2(\RK_{r-2})\big) \oplus P_1(\RK_{r-1}) \oplus \bcast\big(\RotSub(\RK_{r-1}[\text{col } 3]) \oplus \mathrm{RCON}_{r-2}\big).
+\end{equation}
+Here:
+\begin{itemize}
+    \item $P_2 = \SR \circ \RC_1 \circ \RR_1$ is the 16-byte permutation defined by $P_2(X)[i] = X[\pi_2(i)]$ with
+    \[
+    \pi_2 = [5,\, 10,\, 15,\, 0,\; 9,\, 14,\, 3,\, 4,\; 13,\, 2,\, 7,\, 8,\; 1,\, 6,\, 11,\, 12],
+    \]
+    which corresponds to $\pi_2(4c + r) = 4((c + r + 1) \bmod 4) + ((r + 1) \bmod 4)$.
+    \item $P_1 = \RC_3$ is the 32-bit word rotation $P_1(X)[i] = X[\pi_1(i)]$ with
+    \[
+    \pi_1 = [12,\, 13,\, 14,\, 15,\; 0,\, 1,\, 2,\, 3,\; 4,\, 5,\, 6,\, 7,\; 8,\, 9,\, 10,\, 11],
+    \]
+    which is a single x86 instruction \texttt{\_mm\_shuffle\_epi32(RK[r-1], 0x93)}.
+    \item $\RotSub(w) = \RotWord(\SubWord(w))$ is applied on \emph{every} step $r \in \{2, \dots, 14\}$ using lane~3 of $\AKGA$ followed by $\PSHUFD(\hex{0xFF})$.
+    \item The 13 distinct round constants are the standard powers of $x$ in $\F_{2^8} = \F_2[x]/(x^8 + x^4 + x^3 + x + 1)$:
+    \[
+    \mathrm{RCON}_{0..12} = [\hex{0x01}, \hex{0x02}, \hex{0x04}, \hex{0x08}, \hex{0x10}, \hex{0x20}, \hex{0x40}, \hex{0x80}, \hex{0x1B}, \hex{0x36}, \hex{0x6C}, \hex{0xD8}, \hex{0xAB}],
+    \]
+    eliminating even/odd asymmetry and preventing slide attacks.
+\end{itemize}
+
+Algorithm~\ref{alg:optksc} gives the exact x86 AES-NI expansion step for $\OptKSC$.
+Each step uses one $\AKGA$ (4 S-boxes, identical to FIPS-197), one $\PSHUFD(\hex{0xFF})$, one $\PSHUFB$, one $L_1$, one $\PSHUFD(\hex{0x93})$, and two $\PXOR$ instructions.
+
+\begin{algorithm}[t]
+\caption{One expansion step of $\OptKSC$ in x86 AES-NI (4 S-boxes per round key).}
+\label{alg:optksc}
+\begin{algorithmic}[1]
+\Require Previous round keys $k_{r-2}, k_{r-1} \in \texttt{\_\_m128i}$, round constant $rc = \mathrm{RCON}_{r-2}$, fixed mask $m_2 = \texttt{\_mm\_setr\_epi8}(5,10,15,0,9,14,3,4,13,2,7,8,1,6,11,12)$.
+\Ensure Next round key $k_r \in \texttt{\_\_m128i}$.
+\State $kg \gets \texttt{\_mm\_aeskeygenassist\_si128}(k_{r-1}, rc)$
+\State $kg \gets \texttt{\_mm\_shuffle\_epi32}(kg, \hex{0xFF})$ \Comment{Broadcast $\RotSub(\text{col } 3) \oplus rc$}
+\State $a \gets \texttt{apply\_L1}(\texttt{\_mm\_shuffle\_epi8}(k_{r-2}, m_2))$ \Comment{$L_1(P_2(k_{r-2}))$}
+\State $b \gets \texttt{\_mm\_shuffle\_epi32}(k_{r-1}, \hex{0x93})$ \Comment{$P_1(k_{r-1}) = \RC_3(k_{r-1})$}
+\State \Return $\texttt{\_mm\_xor\_si128}(\texttt{\_mm\_xor\_si128}(a, b), kg)$
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Bijectivity and Reference Test Vector}
+
+\begin{proposition}[Bijectivity of $\OptKSC$]
+\label{prop:bij}
+For every $r \in \{2, \dots, 14\}$, the state transition $(\RK_{r-2}, \RK_{r-1}) \mapsto (\RK_{r-1}, \RK_r)$ of $\OptKSC$ is a bijection on $\{0,1\}^{256}$.
+\end{proposition}
+
+\begin{proof}
+Given $(\RK_{r-1}, \RK_r)$, both $P_1(\RK_{r-1})$ and $g_r = \bcast(\RotSub(\RK_{r-1}[\text{col } 3]) \oplus \mathrm{RCON}_{r-2})$ depend only on $\RK_{r-1}$.
+Therefore, we recover $\RK_{r-2}$ uniquely via the explicit inverse formula
+\begin{equation}
+\label{eq:optksc-inv}
+\RK_{r-2} = P_2^{-1}\Big(L_1^{-1}\big(\RK_r \oplus P_1(\RK_{r-1}) \oplus g_r\big)\Big).
+\end{equation}
+Since $L_1$ is lower-triangular with unit diagonal and $\pi_2$ is a permutation of $\{0, \dots, 15\}$, both $L_1^{-1}$ and $P_2^{-1}$ exist and are unique.
+\end{proof}
+
+We verified~\eqref{eq:optksc} and~\eqref{eq:optksc-inv} forward and backward over all 14 rounds on 10,000 random 256-bit keys with zero mismatches.
+For the standard test key $K = \hex{00010203}\dots\hex{1e1f}$, both our Python reference implementation and our x86 AES-NI implementation produce the exact final round key
+\[
+\RK_{14} = \hex{275ed08fad8bde006a775190844fa341}.
+\]
+
+\section{Exact Related-Key and Key-Committing Security Proofs for $\OptKSC$}
+\label{sec:proofs}
+
+\subsection{Verification Method and Scope}
+
+We verify active S-box lower bounds using two complementary exact engines (both implemented in our AVX2 C++ verifier \texttt{ks\_part3\_exact.cpp}, whose AVX2 transition kernel is bit-exact self-tested against a scalar reference across 20 random 65,536-state tables on startup):
+
+\begin{enumerate}
+    \item \textbf{Exact symbolic $\F_2$ key-schedule search with column-wise min-plus DP ($\mathrm{KS} \ge 0$).}
+    For a given round count $R \le 8$ and number of active key-schedule S-boxes $k = \mathrm{KS}$, we enumerate all $\binom{s(R-1)}{k}$ subsets of active key-schedule S-box positions.
+    For each subset, we introduce $k$ fresh symbolic output variables (one per active key-schedule S-box) alongside the 32 starting key variables, compute the exact $\F_2$ nullspace of all inactive-tap equations, and walk all valid vectors using Gray codes.
+    For every valid key-difference sequence $(\Delta \RK_1, \dots, \Delta \RK_{R-1})$, we run an exact 65,536-state factored column-wise min-plus dynamic program over the AES round function (modeling exact $\SR$ and exact MDS branch number 5 on every column of $\MC$), pruned with an exact admissible disjoint-round lower bound.
+    This gives the \emph{exact} minimum total active S-boxes ($\text{State} + \mathrm{KS}$) over all single-value $\F_2$ key-schedule realizations.
+
+    \item \textbf{Exact multi-value $\F_{2^8}$ linear-matroid flat enumeration on $R = 8$ ($\mathrm{KS} = 0, 1$).}
+    Evaluating byte differences over $\F_2$ assumes all active linear combinations share one nonzero byte value, so two equal symbols always cancel.
+    Over $\F_{2^8}$, distinct nonzero byte values can either cancel or stay nonzero depending on which linear functionals vanish on the chosen vector $x \in \F_{2^8}^d$.
+    The set of linear forms in $\F_2^d$ that vanish on any nonzero $x \in \F_{2^8}^d$ is always a \emph{proper $\F_2$-linear subspace} $S \subsetneq \F_2^d$ (a flat of the linear matroid).
+    Conversely, every proper subspace $S \subsetneq \F_2^d$ determines an exact byte-activity mask for all round keys: byte $(r, b)$ with symbolic linear form $\ell_{r,b} \in \F_2^d$ is active if and only if $\ell_{r,b} \notin S$.
+    For $R = 8$ and $\mathrm{KS} = 0$ ($d = 4$), there are exactly 66 proper subspaces of $\F_2^4$.
+    For $R = 8$ and $\mathrm{KS} = 1$ ($d = 6$, across all 28 active KS positions), there are exactly 2,824 proper subspaces of $\F_2^6$, giving $28 \times 2{,}824 = 79{,}072$ total flats (of which 60,032 satisfy the nonzero input/output constraint on the active S-box).
+    Checking all 66 and 79,072 flats with exact DP covers \emph{every} multi-value $\F_{2^8}$ difference vector without exception.
+\end{enumerate}
+
+\begin{lemma}[Completeness of Linear-Matroid Flat Enumeration over $\F_{2^8}$]
+\label{lem:flats}
+Let $L = \{\ell_1, \dots, \ell_m\} \subset \F_2^d$ be a collection of $\F_2$-linear forms on $\F_{2^8}^d$ (with $d \le 8$).
+For every nonzero byte vector $x \in \F_{2^8}^d \setminus \{0\}$, the vanishing set $S(x) = \{\ell \in \F_2^d : \langle \ell, x \rangle = 0\}$ is a proper $\F_2$-linear subspace of $\F_2^d$.
+Conversely, every proper $\F_2$-linear subspace $S \subsetneq \F_2^d$ is realized as $S = S(x)$ for some $x \in \F_{2^8}^d \setminus \{0\}$.
+\end{lemma}
+
+\begin{proof}
+Viewing $\F_{2^8}$ as an 8-dimensional vector space over $\F_2$, the map $\ell \mapsto \langle \ell, x \rangle$ is an $\F_2$-linear map from $\F_2^d$ to $\F_2^8$, so its kernel $S(x)$ is an $\F_2$-linear subspace of $\F_2^d$; it is proper because $x \ne 0$.
+Conversely, given any proper subspace $S \subsetneq \F_2^d$ of dimension $k < d$, let $H \in \F_2^{(d-k) \times d}$ be a parity-check matrix whose row space is $S^\perp$ (so $S = \ker(H)$).
+Since $d - k \le d \le 8$, choose $d - k$ elements $b_1, \dots, b_{d-k} \in \F_{2^8}$ that are linearly independent over $\F_2$, and set $x = \sum_{j=1}^{d-k} b_j H_j^\top \in \F_{2^8}^d$, where $H_j$ is row $j$ of $H$.
+Then $\langle \ell, x \rangle = \sum_{j=1}^{d-k} \langle \ell, H_j \rangle b_j = 0$ if and only if $\langle \ell, H_j \rangle = 0$ for all $j$, which holds if and only if $\ell \in S$.
+\end{proof}
+
+Lemma~\ref{lem:flats} guarantees that enumerating all proper $\F_2$-subspaces of $\F_2^d$ (66 for $d=4$ and 2,824 for $d=6$) tests the exact set of byte-activity masks achievable by \emph{any} multi-value $\F_{2^8}$ key difference.
+
+\subsection{Exact Related-Key Active S-Box Bounds ($R = 2 \dots 8$)}
+
+For $R = 2, 3, 4$, $\OptKSC$ has unconditional exact minimum active S-boxes $(0, 1, 4)$ for all $\mathrm{KS} \ge 0$:
+\begin{itemize}
+    \item At $R = 2$, setting $\Delta \RK_1 = 0$ and $\Delta M = \Delta \RK_0 \ne 0$ gives 0 active S-boxes (universal for all 256-bit key schedules).
+    \item At $R = 3$, since $L_1 \circ P_2$ is bijective, $(\Delta \RK_1, \Delta \RK_2) \ne (0, 0)$, and setting $\Delta \RK_1 = 0$, $\Delta \RK_0 = P_2^{-1}(L_1^{-1}(e_0))$ gives $\wt(\Delta \RK_2) = 1$ and 1 active state S-box.
+    \item At $R = 4$, our exact $\mathrm{KS} = 0$ search gives 4 active S-boxes ($\text{St}=4, \mathrm{KS}=0$), and an exhaustive check over all $\binom{64}{2} = 2{,}016$ weight-2 state patterns (and all weight-1 patterns) over $\F_{2^8}$ confirms zero trails with $\text{St} + \mathrm{KS} \le 3$ (verified in \texttt{verify\_all.py}).
+\end{itemize}
+
+For $R = 5, 6, 7, 8$, Table~\ref{tab:exact-rk} reports all verified exact active S-box bounds for $\OptKSC$ alongside FIPS-197, $\tAES\text{-}256$, $\KSFPOT$ (both parities), and $\KSFNEX$.
+
+\begin{table}[t]
+\centering
+\caption{Exact related-key active S-box lower bounds ($\text{State} + \mathrm{KS}$) from \texttt{ks\_part3\_exact.cpp}. On $R=8$, the last two columns report exact multi-value $\F_{2^8}$ linear-matroid flat minima across all 66 ($\mathrm{KS}=0$) and 79,072 ($\mathrm{KS}=1$) flats.}
+\label{tab:exact-rk}
+\small
+\setlength{\tabcolsep}{4.2pt}
+\begin{tabular}{@{}l|ccccc|ccccc|cc@{}}
+\toprule
+\multirow{2}{*}{Scheme} & \multicolumn{5}{c|}{$R=7$ exact ($\F_2$, by $\mathrm{KS}$)} & \multicolumn{5}{c|}{$R=8$ exact ($\F_2$, by $\mathrm{KS}$)} & \multicolumn{2}{c}{$R=8$ $\F_{2^8}$ flats} \\
+ & $0$ & $1$ & $2$ & $3$ & $4$ & $0$ & $1$ & $2$ & $3$ & $4$ & $\mathrm{KS}=0$ & $\mathrm{KS}=1$ \\
+\midrule
+FIPS-197 AES-256 & 5 & 6 & 10 & 12 & --- & 25 & 10 & 10 & 18 & --- & 25 & \textbf{10} \\
+$\tAES\text{-}256$ ($\KSFHL$) & 24 & 20 & 18 & 18 & --- & 30 & 26 & 23 & 22 & --- & 30 & 25 \\
+$\KSFPOT(\hex{0x00},\hex{0xEA})$ & \textbf{8} & \textbf{8} & 15 & --- & --- & \textbf{9} & 16 & 15 & --- & --- & --- & --- \\
+$\KSFPOT(\hex{0xEA},\hex{0x00})$ & \textbf{7} & 9 & 12 & --- & --- & 25 & 13 & 13 & --- & --- & --- & --- \\
+$\KSFNEX$ (8 S/RK) & $\infty$ & $\infty$ & 27 & --- & --- & --- & --- & --- & --- & --- & --- & --- \\
+\midrule
+$\OptKSC$ (Ours) & \textbf{20} & \textbf{19} & \textbf{18} & \textbf{18} & \textbf{18} & \textbf{26} & \textbf{25} & \textbf{25} & \textbf{24} & \textbf{25} & \textbf{22} & \textbf{21} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+On $\OptKSC$, the full exact progression for $R = 2, 3, 4, 5, 6, 7, 8$ is:
+\[
+0,\; 1,\; 4,\; 10,\; 14,\; 18,\; 24 \qquad (\F_2,\; \mathrm{KS}=0\text{ at }R=5;\; \mathrm{KS}\le 2\text{ at }R=6;\; \mathrm{KS}\le 4\text{ at }R=7,8),
+\]
+where the $R=7$ proof covers all $1 + 24 + 276 + 2{,}024 + 10{,}626 = 12{,}951$ patterns (2,720,256 valid vectors at $\mathrm{KS}=4$, 31.47\,s) and the $R=8$ proof covers all $1 + 28 + 378 + 3{,}276 + 20{,}475 = 24{,}158$ patterns (327,600 valid vectors at $\mathrm{KS}=4$, 11.00\,s).
+
+The $\F_{2^8}$ flat test on $R = 8$ shows why multi-value analysis matters.
+On $\OptKSC$, allowing distinct nonzero byte values in $\F_{2^8}$ lowers the $R=8$ minimum from 26 to 22 at $\mathrm{KS}=0$ and from 25 to 21 at $\mathrm{KS}=1$ (a 4-S-box drop).
+Even after this exact $\F_{2^8}$ drop, $\OptKSC$ maintains 21--22 active S-boxes at $R=8$, more than double FIPS-197's 10 active S-boxes.
+Table~\ref{tab:optc-witnesses} records the exact witness round-key activity masks that achieve the tightest bounds on $\OptKSC$ across $R = 4 \dots 8$.
+
+\begin{table}[t]
+\centering
+\caption{Tightest verified witness round-key activity masks $\Delta \RK_{0..R}$ for $\OptKSC$ from \texttt{ks\_part3\_exact.cpp} (16-bit column-major masks in hex).}
+\label{tab:optc-witnesses}
+\footnotesize
+\begin{tabular}{@{}llll@{}}
+\toprule
+Setting & Total (St + KS) & Search Space & Witness $\Delta \RK_{0..R}$ \\
+\midrule
+$R=4$, $\mathrm{KS}=0$ ($\F_2$) & 4 (4 + 0) & 1,048,575 vecs & $[\hex{0011},\hex{0000},\hex{0008},\hex{0080},\hex{4c40}]$ \\
+$R=5$, $\mathrm{KS}=0$ ($\F_2$) & 10 (10 + 0) & 65,535 vecs & $[\hex{6b94},\hex{00b4},\hex{0ff0},\hex{0091},\hex{0fb3},\hex{bf38}]$ \\
+$R=6$, $\mathrm{KS}=1$ ($\F_2$) & 14 (13 + 1) & 20 pats, 81,920 vecs & $[\hex{02c4},\hex{01e8},\hex{4990},\hex{0277},\hex{01d0},\hex{0f09},\hex{9410}]$ \\
+$R=7$, $\mathrm{KS}=2$ ($\F_2$) & 18 (16 + 2) & 276 pats, 70,656 vecs & $[\hex{8c65},\hex{0b2f},\hex{0f0f},\hex{c639},\hex{0000},\hex{000f},\hex{00f0},\hex{f1c8}]$ \\
+$R=7$, $\mathrm{KS}=4$ ($\F_2$) & 18 (14 + 4) & 10,626 pats, 2.72M vecs & $[\hex{7ec1},\hex{4084},\hex{06fc},\hex{2be0},\hex{07f0},\hex{c201},\hex{00d9},\hex{f26c}]$ \\
+$R=8$, $\mathrm{KS}=3$ ($\F_2$) & 24 (21 + 3) & 3,276 pats, 52,416 vecs & $[\hex{f7e5},\hex{01ff},\hex{8c3f},\hex{0ce5},\hex{8f6f},\hex{0f07},\hex{80df},\hex{0806},\hex{d66c}]$ \\
+$R=8$, $\mathrm{KS}=0$ ($\F_{2^8}$) & 22 (22 + 0) & all 66 flats of $\F_2^4$ & $[\hex{7fa7},\hex{0b77},\hex{0ffb},\hex{0f29},\hex{0afb},\hex{0ffb},\hex{07e9},\hex{08fb},\hex{b4db}]$ \\
+$R=8$, $\mathrm{KS}=1$ ($\F_{2^8}$) & 21 (20 + 1) & 79,072 flats (60,032 val.) & $[\hex{ffff},\hex{0ffd},\hex{8fff},\hex{07ff},\hex{0fff},\hex{0dfb},\hex{0ffb},\hex{0ffb},\hex{dffb}]$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Key-Committing (1-Round and 2-Round Superbox Inbound) Bounds}
+
+To measure resistance against key-committing rebound attacks ($\Delta M = \Delta C = 0$, $K_1 \ne K_2$), we also compute exact $\mathrm{KS}=0$ outbound active S-box minima when the attacker is given either a free 1-round inbound match (16 free S-boxes in one middle round) or a free 2-round Superbox inbound match (two consecutive middle rounds free).
+Table~\ref{tab:kc-bounds} compares all 4-S-box/round schedules on $R = 6, 7, 8$.
+
+\begin{table}[t]
+\centering
+\caption{Exact $\mathrm{KS}=0$ related-key ($\text{RK}$, free $\Delta M, \Delta C$) and key-committing ($\Delta M = \Delta C = 0$) outbound active S-box lower bounds with 1-round (1R-Inb) and 2-round Superbox (2R-Inb) inbound freedom. $R=8$ uses all 66 $\F_{2^8}$ flats.}
+\label{tab:kc-bounds}
+\small
+\begin{tabular}{@{}l|ccc|ccc|ccc@{}}
+\toprule
+\multirow{2}{*}{Scheme} & \multicolumn{3}{c|}{$R=6$ ($\mathrm{KS}=0$)} & \multicolumn{3}{c|}{$R=7$ ($\mathrm{KS}=0$)} & \multicolumn{3}{c}{$R=8$ ($\mathrm{KS}=0$, 66 flats)} \\
+ & RK & 1R-Inb & 2R-Inb & RK & 1R-Inb & 2R-Inb & RK & 1R-Inb & 2R-Inb \\
+\midrule
+FIPS-197 AES-256 & 5 & 12 & 5 & 5 & 28 & 23 & 25 & 41 & 33 \\
+$\tAES\text{-}256$ ($\KSFHL$) & 16 & 14 & 6 & 24 & 28 & 20 & 30 & 39 & 31 \\
+$\KSFPOT(\hex{0x00},\hex{0xEA})$ & 4 & 9 & 5 & 8 & 22 & 10 & 9 & 28 & 18 \\
+$\KSFPOT(\hex{0xEA},\hex{0x00})$ & 5 & 10 & 5 & 7 & 23 & 17 & 25 & 34 & 28 \\
+\midrule
+$\OptKSC$ (Ours) & \textbf{15} & \textbf{19} & \textbf{15} & \textbf{20} & \textbf{23} & \textbf{20} & \textbf{22} & \textbf{33} & \textbf{27} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Look at the 6-round key-committing column in Table~\ref{tab:kc-bounds}.
+FIPS-197, $\tAES\text{-}256$, and $\KSFPOT$ all drop to 5--6 outbound active S-boxes with a 2-round inbound (and 9--14 with a 1-round inbound), which is why all three fall to practical 6-round key-committing collisions in milliseconds.
+In contrast, $\OptKSC$ requires at least \textbf{19} outbound active S-boxes with a 1-round inbound and \textbf{15} with a 2-round Superbox inbound ($3\times$ higher than FIPS-197), pushing even a 6-round key-committing rebound far beyond $2^{64}$ (since $15 \times 6 = 90$ bits of outbound probability cost).
+
+\subsection{Implications for Full 14-Round Security and Open Scope}
+
+Since the maximum differential probability of the AES S-box is $2^{-6}$, a 7-round differential characteristic on $\OptKSC$ with at least 18 active S-boxes has probability at most $p \le (2^{-6})^{18} = 2^{-108}$, and an 8-round characteristic with at least 21 active S-boxes has $p \le 2^{-126}$.
+For a 14-round related-key boomerang distinguisher split into two 7-round halves, the boomerang probability is bounded by
+\[
+p^2 q^2 \le (2^{-108})^2 \cdot (2^{-108})^2 \quad\text{or even with a free switch}\quad p^2 \le (2^{-108})^2 = 2^{-216} \ll 2^{-128},
+\]
+blocking the full-round related-key boomerang attacks of Biryukov and Khovratovich~\cite{bk09} with a wide margin.
+On key-committing security, 6 rounds already force 15 outbound S-boxes under 2-round Superbox freedom, and 7 rounds force 20 outbound S-boxes (probability $\le 2^{-120}$).
+
+\begin{remark}[Honest Scope of Our Proof]
+Our exact bounds prove $\mathrm{KS} \le 4$ over $\F_2$ on $R=7, 8$ and $\mathrm{KS} \in \{0, 1\}$ over all $\F_{2^8}$ linear-matroid flats on $R=8$.
+They do not yet constitute a full MILP proof for $\mathrm{KS} \ge 5$ or for $R \ge 9$ rounds.
+Because $\OptKSC$ reaches $\dim \ker_0(9) = 0$ and shows a flat/rising trend from $\mathrm{KS}=3$ to $\mathrm{KS}=4$ on $R=8$ ($24 \to 25$), we expect $\mathrm{KS} \ge 5$ bounds to remain high, but full MILP verification for $\mathrm{KS} \ge 5$ and $R \ge 9$ (using, for instance, the double-MILP method of~\cite{bdf24}) is left for future work.
+\end{remark}
+
+\section{Hardware AES-NI Implementation and Benchmarks}
+\label{sec:bench}
+
+We implemented all five AES-NI key schedules---FIPS-197, $\tAES\text{-}256$, $\KSFPOT(\hex{0x00},\hex{0xEA})$, $\KSFNEX$, and $\OptKSC$---in a single C benchmark (\texttt{bench\_ks\_aesni.c}) compiled with GCC 15.2.0 using \texttt{-O3 -march=native -maes -msse4.1 -mssse3 -fopenmp}.
+All tests ran on an Intel Core Ultra 5 225H (14 cores, hybrid P/E-core architecture, invariant TSC calibrated at 3.686\,GHz).
+Each measurement runs 9 interleaved trials across all five schemes to cancel thermal or frequency drift.
+
+Because hybrid Intel CPUs can migrate threads between performance (P) and efficiency (E) cores, we report \emph{both} regimes transparently:
+\begin{enumerate}
+    \item \textbf{Pinned homogeneous core (\texttt{taskset -c 3}):} removes P/E-core migration completely so all 5 schemes execute on the exact same core at steady clock.
+    \item \textbf{Unpinned turbo / 3-thread peak:} measures peak single-core turbo latency and multi-core throughput on the same machine.
+\end{enumerate}
+
+We evaluate three workloads:
+\begin{itemize}
+    \item \textbf{Benchmark 1 (Key Expansion Only):} serial back-to-back dependency latency (2M expansions/trial) and 4-way pipelined key-expansion throughput (4M expansions/trial).
+    \item \textbf{Benchmark 2 (Full 14R Encryption + Per-Block Rekey):} models Davies--Meyer hashing or rekey-every-block PRF usage (2M blocks/thread/trial).
+    \item \textbf{Benchmark 3 (Amortized 1\,KiB Encryption):} 1 key expansion followed by 64 blocks (4-way pipelined CTR-like loop, 250K messages/thread/trial).
+\end{itemize}
+
+Tables~\ref{tab:bench-turbo} and~\ref{tab:bench-cpu3} show the full results for both regimes.
+
+\begin{table}[t]
+\centering
+\caption{Unpinned turbo / 3-thread peak AES-NI benchmarks on Intel Core Ultra 5 225H (9 interleaved trials, invariant TSC 3.686\,GHz). Percentages compare against FIPS-197.}
+\label{tab:bench-turbo}
+\small
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\multirow{2}{*}{Scheme} & KS Lat.\ min & KS 4x-Pipe min & 14R+Rekey 3T & Amort.\ 1\,KiB 1T / 3T \\
+ & (ns / cyc / $\Delta$) & (ns / M exp/s / $\Delta$) & (M/s / Gbps / \%) & (Gbps / \%) \\
+\midrule
+FIPS-197 & 26.47 / 97.6 / $+0.0\%$ & 19.61 / 50.99 / $+0.0\%$ & 123.86 / 15.85 / 100.0\% & 49.76 (100.0\%) / 128.54 (100.0\%) \\
+$\tAES\text{-}256$ & 26.81 / 98.8 / $+1.3\%$ & 19.80 / 50.50 / $+1.0\%$ & 114.61 / 14.67 / \phantom{0}92.5\% & 50.09 (100.7\%) / 129.98 (101.1\%) \\
+$\KSFPOT$ & 25.91 / 95.5 / $-2.1\%$ & 19.30 / 51.81 / $-1.6\%$ & 124.82 / 15.98 / 100.8\% & 49.51 (\phantom{0}99.5\%) / 120.75 (\phantom{0}93.9\%) \\
+$\KSFNEX$ & 22.98 / 84.7 / $-13.2\%$ & 16.13 / 62.00 / $-17.8\%$ & 144.28 / 18.47 / 116.5\% & 50.04 (100.6\%) / 112.41 (\phantom{0}87.5\%) \\
+\midrule
+$\OptKSC$ & \textbf{27.00 / 99.5 / $+2.0\%$} & \textbf{22.74 / 43.97 / $+16.0\%$} & \textbf{104.85 / 13.42 / \phantom{0}84.7\%} & \textbf{48.24 (\phantom{0}97.0\%) / 109.70 (\phantom{0}85.3\%)} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{Pinned homogeneous core (\texttt{taskset -c 3}) AES-NI benchmarks on Intel Core Ultra 5 225H (9 interleaved trials, invariant TSC 3.686\,GHz). Eliminates P/E-core migration jitter.}
+\label{tab:bench-cpu3}
+\small
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\multirow{2}{*}{Scheme} & KS Lat.\ min & KS 4x-Pipe min & 14R+Rekey 1T & Amort.\ 1\,KiB 1T \\
+ & (ns / cyc / $\Delta$) & (ns / M exp/s / $\Delta$) & (M/s / Gbps / \%) & (Gbps / GB/s / \%) \\
+\midrule
+FIPS-197 & 42.22 / 155.6 / $+0.0\%$ & 36.71 / 27.24 / $+0.0\%$ & 25.86 / 3.31 / 100.0\% & 32.74 / 4.09 / 100.0\% \\
+$\tAES\text{-}256$ & 40.80 / 150.4 / $-3.4\%$ & 37.27 / 26.83 / $+1.5\%$ & 25.10 / 3.21 / \phantom{0}97.1\% & 32.18 / 4.02 / \phantom{0}98.3\% \\
+$\KSFPOT$ & 42.22 / 155.6 / $+0.0\%$ & 37.68 / 26.54 / $+2.7\%$ & 25.43 / 3.25 / \phantom{0}98.3\% & 32.70 / 4.09 / \phantom{0}99.9\% \\
+$\KSFNEX$ & 42.81 / 157.8 / $+1.4\%$ & 39.06 / 25.60 / $+6.4\%$ & 24.08 / 3.08 / \phantom{0}93.1\% & 32.99 / 4.12 / 100.8\% \\
+\midrule
+$\OptKSC$ & \textbf{45.90 / 169.2 / $+8.7\%$} & \textbf{41.70 / 23.98 / $+13.6\%$} & \textbf{24.28 / 3.11 / \phantom{0}93.9\%} & \textbf{32.11 / 4.01 / \phantom{0}98.1\%} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Discussion of Performance Trade-Offs}
+
+Three practical points stand out from Tables~\ref{tab:bench-turbo} and~\ref{tab:bench-cpu3}.
+First, in serial key-expansion latency, the extra $\PSHUFB$, $\PSHUFD(\hex{0x93})$, and $\PXOR$ instructions in $\OptKSC$ execute mostly in parallel with the high-latency $\AKGA$ instruction on the out-of-order CPU pipeline.
+As a result, turbo serial latency grows by only $+2.0\%$ (27.00\,ns vs.\ 26.47\,ns), and pinned core-3 latency grows by $+8.7\%$ (45.90\,ns vs.\ 42.22\,ns).
+Under 4-way pipelining, where the execution ports are saturated, the extra shuffle/XOR operations add $+13.6\%$ to $+16.0\%$.
+
+Second, in realistic encryption workloads, the cost is tiny.
+For amortized 1\,KiB messages, $\OptKSC$ runs at 48.24\,Gbps vs.\ 49.76\,Gbps on turbo (97.0\%) and 32.11\,Gbps vs.\ 32.74\,Gbps on pinned core~3 (98.1\%).
+Even in worst-case per-block rekey mode (Benchmark~2) on pinned core~3, $\OptKSC$ reaches 24.28\,M/s (93.9\% of FIPS-197), slightly ahead of $\KSFNEX$ (24.08\,M/s, 93.1\%).
+(We omit the unpinned 1T column of Benchmark~2 from Table~\ref{tab:bench-turbo} because FIPS-197 landed on an E-core at 23.79\,M/s while the other schemes ran on a P-core at 36.75--49.53\,M/s; the pinned core-3 measurement in Table~\ref{tab:bench-cpu3} gives the clean 1T comparison.)
+
+Third, comparing $\OptKSC$ with $\KSFNEX$~\cite{kttii25} shows a clear software vs.\ hardware trade-off.
+On x86 AES-NI, $\AKGA$ always computes 8 S-boxes internally, so $\KSFNEX$ runs faster in pure software (22.98\,ns turbo, $-13.2\%$) by removing $\PSHUFD$ and using all 8 S-boxes.
+However, in ASIC, FPGA, bitsliced, or masked AES-256 implementations where S-boxes dominate area and randomness cost, $\KSFNEX$ doubles the nonlinear key-schedule hardware from 4 to 8 S-boxes per round key.
+$\OptKSC$ keeps the exact 4-S-box/round budget of FIPS-197 while achieving strong 7--8-round security and retaining 97--98\% of FIPS-197 AES-NI speed.
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+We established the exact structural limits of 4-S-box/round byte-linear AES-256 key schedules.
+By rank-nullity, every such bijective schedule has a zero-KS-S-box kernel of dimension at least 4 over any 9 consecutive round keys.
+Ignoring this structure leads to broken designs.
+$\KSFPOT$ (ACISP 2025) leaves an 8-byte invariant subspace with zero active key-schedule S-boxes up to all 14 rounds.
+As a result, it has at most 8 active S-boxes on 7 rounds and 9 on 8 rounds, and it falls to 0.04\,s 6-round key-committing collisions on both Figure~10 and literal x86.
+Similarly, $\tAES\text{-}256$ (Inscrypt 2016) leaves the sparse internal kernel unchanged and falls to 0.076\,s 6-round key-committing and 0.195\,s 8-round Davies--Meyer collisions.
+
+Our drop-in $\OptKSC$ fixes this by adding a small linear cross-coupling term ($1\,\PSHUFB + 1\,\PSHUFD + 1\,\PXOR$ per round key, zero extra S-boxes) and maximizing the $[144, 4]$ kernel code distance.
+It raises the kernel code distance from $(13, 5)$ to $(50, 35)$, reaches at least 18 active S-boxes on 7 rounds ($\mathrm{KS} \le 4$) and 21--24 on 8 rounds ($\F_{2^8}$ flats and $\F_2$), and blocks 6-round key-committing rebounds (15 outbound S-boxes even with 2-round Superbox freedom).
+In AES-NI benchmarks, it keeps 97--98\% of FIPS-197 amortized encryption speed.
+
+\paragraph{Code Availability.}
+All source code, verification scripts, and AES-NI benchmarks are publicly available at \url{https://github.com/xcupi/aes256-4sbox-keyschedule-limits}.
+
+\paragraph{Disclosure of AI Assistance.}
+AI coding and research assistants were used during this work to help implement search tools, run hardware benchmarks, and edit parts of the manuscript text. All proofs, exact active S-box bounds, collision vectors, and AES-NI measurements were checked independently by runnable software tests.
+
+\bibliographystyle{plain}
+\bibliography{refs}
+
+\appendix
+\section{Artifact Reproducibility}
+\label{app:artifact}
+
+All code and verification scripts are included in the \texttt{code/} directory alongside this manuscript:
+\begin{itemize}
+    \item \texttt{make verify}: runs \texttt{verify\_all.py} (verifying Theorem~\ref{thm:rank-nullity}, Table~\ref{tab:kerdims}, $[144, 4]$ code distances, Theorem~\ref{thm:pot-inv} on all four $\KSFPOT$ variants, both 6-round $\KSFPOT$ collisions in Table~\ref{tab:pot-vectors}, both $\tAES\text{-}256$ collisions in Table~\ref{tab:taes-vectors}, 10,000-key bijectivity of $\OptKSC$ and $\OptKSA$, and the unconditional $R=4$ check) followed by \texttt{./bench\_ks\_aesni --verify-only} (cross-checking all attack vectors and $\OptKSC$ $\RK_{14}$ on real x86 AES-NI silicon).
+    \item \texttt{make exact}: compiles and runs \texttt{ks\_part3\_exact.cpp} (AVX2 + OpenMP) to reproduce all exact active S-box bounds in Table~\ref{tab:exact-rk}.
+    \item \texttt{make bench}: compiles and runs \texttt{bench\_ks\_aesni.c} to reproduce the AES-NI hardware benchmarks in Tables~\ref{tab:bench-turbo} and~\ref{tab:bench-cpu3} (prepend \texttt{taskset -c 3} for pinned single-core results).
+\end{itemize}
+
+\end{document}
